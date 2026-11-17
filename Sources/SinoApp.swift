@@ -51,6 +51,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
     @Published var fanMode: FanMode = .auto
     @Published var fanTargets: [Int: Double] = [:]
     @Published var fanCtlBusy = false
+    @Published var fanCtlError: String? = nil
     private var fanHold: Timer?
     private let fanQueue = DispatchQueue(label: "com.lov3u.sino.fanctl", qos: .userInitiated)
     private var fanGen: UInt64 = 0
@@ -410,6 +411,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         fanHold?.invalidate()
         fanHold = nil
         fanMode = .auto
+        fanCtlError = nil
         sampler.trackTemps = false
         fanTargets = [:]
         fanReassertInFlight = false
@@ -442,6 +444,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
 
     func setFanMode(_ mode: FanMode) {
         if fanCtlBusy { return }
+        fanCtlError = nil
         if mode == .auto {
             releaseFans()
             return
@@ -459,7 +462,13 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.fanCtlBusy = false
-                if self.fanGen == gen && ok { self.armFans(mode) }
+                if self.fanGen == gen {
+                    if ok {
+                        self.armFans(mode)
+                    } else {
+                        self.fanCtlError = "Fan helper did not authorize or start."
+                    }
+                }
             }
         }
     }
@@ -3299,6 +3308,11 @@ struct Dashboard: View {
         switch sec {
         case "fans":
             Card("FANS", "fan", pal) {
+                if let err = app.fanCtlError {
+                    Text(err)
+                        .font(Palette.tiny)
+                        .foregroundStyle(.red)
+                }
                 if app.fanMode == .curve {
                     Text(String(format: "Hottest %.0f °C → %.0f RPM", app.hottestTemp(), app.curveTarget()))
                         .font(Palette.tiny)

@@ -1604,6 +1604,11 @@ struct SettingsRoot: View {
                     Text(fanModeCaption)
                         .font(Chrome.caption)
                         .foregroundStyle(.secondary)
+                    if let err = app.fanCtlError {
+                        Text(err)
+                            .font(Chrome.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)

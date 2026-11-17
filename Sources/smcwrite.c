@@ -258,7 +258,9 @@ static int peer_ok(int fd) {
             if (SecCodeCopyPath(guest, kSecCSDefaultFlags, &code_url) == errSecSuccess && code_url) {
                 if (CFURLGetFileSystemRepresentation(code_url, true, (UInt8 *)code_path, sizeof(code_path))) {
                     char code_real[PATH_MAX];
-                    if (realpath(code_path, code_real) && strcmp(code_real, ALLOWED_EXE_PATH) == 0) {
+                    /* SecCodeCopyPath returns the .app bundle root for app bundles; proc_pidpath already verified ALLOWED_EXE_PATH. */
+                    if (realpath(code_path, code_real) &&
+                        (strcmp(code_real, ALLOWED_APP_DIR) == 0 || strcmp(code_real, ALLOWED_EXE_PATH) == 0)) {
                         CFDictionaryRef info = NULL;
                         if (SecCodeCopySigningInformation(guest, kSecCSSigningInformation, &info) == errSecSuccess && info) {
                             CFStringRef ident = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);

@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-#define SINO_HELPER_VERSION 2
+#define SINO_HELPER_VERSION 3
 int sino_smc_init(void);
 void sino_smc_shutdown(void);
 int sino_smc_decode_float(const unsigned char *raw, int got, uint32_t data_type, float *out);
