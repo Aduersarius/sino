@@ -20,6 +20,7 @@ final class LidSensor {
     private var everFound = false
     private var sentSilent = false
     private var retryWork: DispatchWorkItem?
+    private var policy = LidPollPolicy()
 
     private init() {}
 
@@ -28,6 +29,9 @@ final class LidSensor {
             self.running = true
             if self.timer != nil {
                 if let device = self.device, let angle = Self.read(device) {
+                    let wasIdle = self.policy.rate == .idle
+                    self.policy.reset(initialAngle: angle, nowNs: DispatchTime.now().uptimeNanoseconds)
+                    if wasIdle { self.scheduleTimerLocked(.active) }
                     self.publish(angle)
                 }
                 return
@@ -71,15 +75,32 @@ final class LidSensor {
         everFound = true
         available = true
         self.device = device
+        policy.reset(initialAngle: initialAngle, nowNs: DispatchTime.now().uptimeNanoseconds)
         publish(initialAngle)
 
         let clock = DispatchSource.makeTimerSource(queue: queue)
-        // The sensor only changes its report every ~90 ms (measured), so 30 Hz polling is
-        // already three samples per change; faster costs power for duplicates.
-        clock.schedule(deadline: .now() + .milliseconds(33), repeating: .milliseconds(33), leeway: .milliseconds(3))
         clock.setEventHandler { [weak self] in self?.poll() }
         timer = clock
+        scheduleTimerLocked(.active)
         clock.resume()
+    }
+
+    private func scheduleTimerLocked(_ rate: LidPollPolicy.Rate) {
+        guard let timer else { return }
+        switch rate {
+        case .active:
+            timer.schedule(
+                deadline: .now() + .milliseconds(LidPollPolicy.activeIntervalMs),
+                repeating: .milliseconds(LidPollPolicy.activeIntervalMs),
+                leeway: .milliseconds(LidPollPolicy.activeLeewayMs)
+            )
+        case .idle:
+            timer.schedule(
+                deadline: .now() + .milliseconds(LidPollPolicy.idleIntervalMs),
+                repeating: .milliseconds(LidPollPolicy.idleIntervalMs),
+                leeway: .milliseconds(LidPollPolicy.idleLeewayMs)
+            )
+        }
     }
 
     private func stopLocked() {
@@ -90,6 +111,7 @@ final class LidSensor {
         if let device { IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone)) }
         device = nil
         failures = 0
+        policy.reset()
     }
 
     private func scheduleRetryLocked(after delay: TimeInterval) {
@@ -119,7 +141,13 @@ final class LidSensor {
         }
         failures = 0
         sentSilent = false
-        publish(angle)
+        let decision = policy.sample(angle, nowNs: DispatchTime.now().uptimeNanoseconds)
+        if let nextRate = decision.rateChange {
+            scheduleTimerLocked(nextRate)
+        }
+        if decision.publish {
+            publish(angle)
+        }
     }
 
     private func publish(_ angle: Double?) {

@@ -811,8 +811,7 @@ final class Updater: NSObject, ObservableObject, UNUserNotificationCenterDelegat
         isUpdating = true
         updateProgress = "Downloading update…"
 
-        let session = URLSession(configuration: .default)
-        session.downloadTask(with: dl) { tempURL, resp, err in
+        URLSession.shared.downloadTask(with: dl) { tempURL, resp, err in
             if let err {
                 DispatchQueue.main.async {
                     self.isUpdating = false
@@ -1674,8 +1673,7 @@ struct SettingsRoot: View {
                 Divider().padding(.leading, 14)
                 row("Install") {
                     Button(FanCtl.ready ? "Reinstall…" : "Install…") {
-                        _ = FanCtl.install()
-                        app.objectWillChange.send()
+                        app.installFanHelper()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

@@ -9,9 +9,12 @@ final class LiveDesktop: NSObject {
     static let shared = LiveDesktop()
 
     private var stream: SCStream?
+    private let bufferLock = NSLock()
     private var latestBuffer: CVPixelBuffer?
     private var latestAt = Date.distantPast
     private var starting = false
+    private var desiredRunning = false
+    private var generation: UInt64 = 0
     private let queue = DispatchQueue(label: "com.lov3u.sino.live")
     private let context = CIContext(options: [.cacheIntermediates: false])
 
@@ -20,12 +23,19 @@ final class LiveDesktop: NSObject {
     var isRunning: Bool { stream != nil }
 
     func start() {
+        desiredRunning = true
         guard stream == nil, !starting else { return }
         starting = true
-        Task {
-            defer { starting = false }
+        generation &+= 1
+        let gen = generation
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.generation == gen { self.starting = false }
+            }
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard self.desiredRunning, self.generation == gen else { return }
                 guard let display = content.displays.first(where: { CGDisplayIsBuiltin($0.displayID) != 0 })
                 else { return }
                 let own = content.windows.filter { $0.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier }
@@ -39,15 +49,16 @@ final class LiveDesktop: NSObject {
                 }?.backingScaleFactor ?? 2
                 config.width = Int(Double(display.width) * scale)
                 config.height = Int(Double(display.height) * scale)
-                // Low rate while armed: the frame is only needed as the identity picture at the
-                // start of a fold, so 10 fps is enough and costs almost nothing. A per-gesture
-                // stream lost the race with a fast close.
                 config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
                 config.queueDepth = 3
                 config.showsCursor = false
                 let stream = SCStream(filter: filter, configuration: config, delegate: nil)
                 try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
                 try await stream.startCapture()
+                guard self.desiredRunning, self.generation == gen else {
+                    try? await stream.stopCapture()
+                    return
+                }
                 self.stream = stream
                 foldLog("live stream started")
             } catch {
@@ -57,15 +68,26 @@ final class LiveDesktop: NSObject {
     }
 
     func stop() {
-        guard let stream else { return }
-        self.stream = nil
+        desiredRunning = false
+        generation &+= 1
+        starting = false
+        let active = stream
+        stream = nil
+        bufferLock.lock()
         latestBuffer = nil
-        Task { try? await stream.stopCapture() }
+        latestAt = .distantPast
+        bufferLock.unlock()
+        guard let active else { return }
+        Task { try? await active.stopCapture() }
     }
 
     /// Newest frame, only if it is recent enough to stand in for the live desktop.
     func freshImage(maxAge: TimeInterval = 0.35) -> CGImage? {
-        guard Date().timeIntervalSince(latestAt) <= maxAge, let buffer = latestBuffer else { return nil }
+        bufferLock.lock()
+        let buffer = latestBuffer
+        let at = latestAt
+        bufferLock.unlock()
+        guard Date().timeIntervalSince(at) <= maxAge, let buffer else { return nil }
         let image = CIImage(cvPixelBuffer: buffer)
         return context.createCGImage(image, from: image.extent)
     }
@@ -76,7 +98,9 @@ extension LiveDesktop: SCStreamOutput {
                 of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        bufferLock.lock()
         latestBuffer = buffer
         latestAt = Date()
+        bufferLock.unlock()
     }
 }

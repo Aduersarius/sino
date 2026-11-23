@@ -62,12 +62,6 @@ int sino_smc_decode_float(const unsigned char *raw, int got, uint32_t data_type,
         *out = (float)(((uint16_t)raw[0] << 8) | raw[1]);
         return 0;
     }
-    if (got >= 4) {
-        float v = 0;
-        memcpy(&v, raw, 4);
-        *out = v;
-        return 0;
-    }
     return -1;
 }
 
@@ -216,6 +210,7 @@ int sino_smc_temps(char *names32, float *celsius, int cap) {
         {"Tp05", "CPU"},
         {"Tp09", "CPU E"},
         {"Tp0b", "CPU E"},
+        {"Tg05", "GPU"},
         {"Tg0P", "GPU"},
         {"Ts0P", "Skin"},
         {"TB1T", "Battery"},

@@ -857,8 +857,14 @@ final class Sampler: ObservableObject {
     private func kickNetTop() {
         if dumping || netTopBusy || Date().timeIntervalSince(netTopAt) < 2 { return }
         netTopBusy = true
+        let lastAt = netTopAt
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            defer { DispatchQueue.main.async { self?.netTopBusy = false } }
+            defer {
+                DispatchQueue.main.async {
+                    self?.netTopAt = Date()
+                    self?.netTopBusy = false
+                }
+            }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
             p.arguments = ["-P", "-L", "1", "-x"]
@@ -866,12 +872,25 @@ final class Sampler: ObservableObject {
             p.standardOutput = pipe
             p.standardError = FileHandle.nullDevice
             do { try p.run() } catch { return }
+            let killWork = DispatchWorkItem {
+                guard p.isRunning else { return }
+                p.terminate()
+                let pid = p.processIdentifier
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    if p.isRunning, pid > 0 { kill(pid, SIGKILL) }
+                }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0, execute: killWork)
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
-            let raw = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            guard let self else { return }
+            killWork.cancel()
+            try? pipe.fileHandleForReading.close()
+            guard p.terminationStatus == 0,
+                  let raw = String(data: data, encoding: .utf8), !raw.isEmpty,
+                  let self else { return }
             var next: [pid_t: (UInt64, UInt64)] = [:]
             var best: (pid_t, String, Double) = (0, "—", 0)
-            let dt = max(0.5, Date().timeIntervalSince(self.netTopAt == .distantPast ? Date() : self.netTopAt))
+            let dt = max(0.5, Date().timeIntervalSince(lastAt == .distantPast ? Date() : lastAt))
             for line in raw.split(separator: "\n").dropFirst() {
                 let cols = line.split(separator: ",", omittingEmptySubsequences: false)
                 guard cols.count > 5 else { continue }
@@ -891,7 +910,6 @@ final class Sampler: ObservableObject {
             }
             self.prevNetProc = next
             DispatchQueue.main.async {
-                self.netTopAt = Date()
                 guard self.heavy, best.2 > 0 else { return }
                 let app = best.0 > 0 ? NSRunningApplication(processIdentifier: best.0) : nil
                 self.netTopName = app?.localizedName ?? best.1
@@ -1321,7 +1339,8 @@ private func linkMAC(_ sa: UnsafePointer<sockaddr>) -> String? {
 }
 
 private func currentSSID(bsd: String) -> String? {
-    let wifi = CWWiFiClient.shared().interface()
+    let client = CWWiFiClient.shared()
+    let wifi = client.interface(withName: bsd) ?? client.interface()
     if let s = wifi?.ssid(), !s.isEmpty { return s }
     let name = wifi?.interfaceName ?? bsd
     if let store = SCDynamicStoreCreate(nil, "sino-ssid" as CFString, nil, nil),
@@ -1334,45 +1353,21 @@ private func currentSSID(bsd: String) -> String? {
             return s
         }
     }
-    if let s = ssidFromProfiles(wifi), !s.isEmpty { return s }
-    return airportSSID(name)
-}
-
-// networksetup last; without Location it prints “not associated”. cache so we don’t spawn every tick
-private var airportSSIDAt = Date.distantPast
-private var airportSSIDCached: String?
-
-private func airportSSID(_ bsd: String) -> String? {
-    if Date().timeIntervalSince(airportSSIDAt) < 30 { return airportSSIDCached }
-    airportSSIDAt = Date()
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-    p.arguments = ["-getairportnetwork", bsd]
-    let out = Pipe()
-    p.standardOutput = out
-    p.standardError = Pipe()
-    do { try p.run() } catch { airportSSIDCached = nil; return nil }
-    p.waitUntilExit()
-    let raw = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    let prefix = "Current Wi-Fi Network: "
-    guard t.hasPrefix(prefix) else { airportSSIDCached = nil; return nil }
-    let s = String(t.dropFirst(prefix.count))
-    airportSSIDCached = s.isEmpty ? nil : s
-    return airportSSIDCached
+    return nil
 }
 
 private func currentBSSID(wifi: CWInterface?, ssid: String, channel: Int) -> String? {
     if let b = wifi?.bssid(), !b.isEmpty, b != "00:00:00:00:00:00", b != "02:00:00:00:00:00" {
         return b
     }
-    guard let wifi, let profiles = wifi.configuration()?.networkProfiles else { return nil }
+    guard !ssid.isEmpty, ssid != "—",
+          let wifi, let profiles = wifi.configuration()?.networkProfiles else { return nil }
     let sel = NSSelectorFromString("bssidList")
     var bestMatch: (Date, String)?
     var fallbackMatch: (Date, String)?
     for i in 0..<profiles.count {
         guard let np = profiles.object(at: i) as? CWNetworkProfile,
-              let npSSID = np.ssid, npSSID == ssid || ssid == "—" || ssid.isEmpty,
+              let npSSID = np.ssid, npSSID == ssid,
               np.responds(to: sel),
               let list = np.value(forKey: "bssidList") as? [[String: Any]]
         else { continue }
@@ -1392,25 +1387,6 @@ private func currentBSSID(wifi: CWInterface?, ssid: String, channel: Int) -> Str
         }
     }
     return (bestMatch ?? fallbackMatch)?.1
-}
-
-// CoreWLAN ssid() is nil without Location; remembered profiles still have AssociatedAt
-private func ssidFromProfiles(_ wifi: CWInterface?) -> String? {
-    guard let wifi, let profiles = wifi.configuration()?.networkProfiles else { return nil }
-    var best: (Date, String)?
-    let sel = NSSelectorFromString("bssidList")
-    for i in 0..<profiles.count {
-        guard let np = profiles.object(at: i) as? CWNetworkProfile,
-              let ssid = np.ssid, !ssid.isEmpty,
-              np.responds(to: sel),
-              let list = np.value(forKey: "bssidList") as? [[String: Any]]
-        else { continue }
-        for e in list {
-            guard let at = e["AssociatedAt"] as? Date else { continue }
-            if best == nil || at > best!.0 { best = (at, ssid) }
-        }
-    }
-    return best?.1
 }
 
 private func sysctlInt(_ name: String) -> Int? {

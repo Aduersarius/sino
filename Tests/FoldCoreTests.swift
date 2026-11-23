@@ -87,6 +87,20 @@ struct FoldTests {
     stale.captured()
     check(stale.state == .idle, "stale capture ignored")
 
+    // LidPollPolicy: change-only publishing and adaptive idle rate.
+    var poll = LidPollPolicy()
+    poll.reset(initialAngle: 110, nowNs: 1_000_000_000)
+    let dup1 = poll.sample(110, nowNs: 1_500_000_000)
+    check(!dup1.publish && dup1.rateChange == nil && poll.rate == .active, "duplicate before 2 s does not publish or idle")
+    let dupIdle = poll.sample(110, nowNs: 3_000_000_000)
+    check(!dupIdle.publish && dupIdle.rateChange == .idle && poll.rate == .idle, "2 s still transitions to idle without publishing")
+    let dupStillIdle = poll.sample(110, nowNs: 4_000_000_000)
+    check(!dupStillIdle.publish && dupStillIdle.rateChange == nil && poll.rate == .idle, "continued stillness stays idle")
+    let moved = poll.sample(109, nowNs: 4_200_000_000)
+    check(moved.publish && moved.rateChange == .active && poll.rate == .active, "angle change publishes and wakes to active rate")
+    let movedAgain = poll.sample(108, nowNs: 4_233_000_000)
+    check(movedAgain.publish && movedAgain.rateChange == nil && poll.rate == .active, "active angle change publishes without rate churn")
+
     if failures == 0 { print("fold core: all checks passed") } else { print("fold core: \(failures) failure(s)") }
     exit(failures == 0 ? 0 : 1)
 

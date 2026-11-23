@@ -174,12 +174,16 @@ final class FoldSurfaceView: MTKView {
     private var frameLink: CADisplayLink?
     private var hasMoved = false
     private var frameHandler: (() -> Void)?
+    private var alphaRestore: DispatchWorkItem?
+    private var pendingRestoreAlpha: CGFloat?
+    private var hiding = false
 
     /// Backing size only while the fold is essentially unfolded — that is the frame the frozen
     /// copy is judged against, and an upscaled one reads as a sharpness jump at the start and at
     /// the reveal. Once the warp and frost are doing work, point size is invisible and ~7x cheaper.
     /// The reallocation lands on a moving frame, where it is hidden, never at the endpoints.
     private func applyScale() {
+        guard !hiding else { return }
         let progress = FoldMath.progress(angle: angle, tuning: tuning)
         // Sharp only on the way in. Once the fold has actually moved, the drawable stays at point
         // size for the rest of the gesture: resizing again as the lid rises was the visible jump
@@ -192,15 +196,33 @@ final class FoldSurfaceView: MTKView {
         // A resized CAMetalLayer hands back fresh, undrawn buffers; if the panel is on screen the
         // compositor can present one and flash. Hide it for a frame — at this progress the content
         // is within a few degrees of the desktop, so the gap is invisible.
-        let visible = window?.alphaValue ?? 0
-        if visible > 0 { window?.alphaValue = 0 }
+        let visible = pendingRestoreAlpha ?? (window?.alphaValue ?? 0)
+        if visible > 0 {
+            pendingRestoreAlpha = visible
+            window?.alphaValue = 0
+        }
         drawableSize = target
         needsDisplay = true
         if visible > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-                self?.window?.alphaValue = visible
+            alphaRestore?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.hiding else { return }
+                self.alphaRestore = nil
+                let targetAlpha = self.pendingRestoreAlpha ?? visible
+                self.pendingRestoreAlpha = nil
+                self.window?.alphaValue = targetAlpha
             }
+            alphaRestore = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: item)
         }
+    }
+
+    func prepareForHide() {
+        hiding = true
+        alphaRestore?.cancel()
+        alphaRestore = nil
+        pendingRestoreAlpha = nil
+        stopFrameLink()
     }
 
     init(shaderSource: String) {

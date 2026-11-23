@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell script syntax
+        run: bash -n build.sh install.sh tests.sh
+
+      - name: C compile checks
+        run: |
+          SDK="$(xcrun --show-sdk-path)"
+          cc -Wall -Wextra -Werror -fsyntax-only \
+            -isysroot "$SDK" -target arm64-apple-macos14.0 \
+            Sources/SMC.c
+          cc -Wall -Wextra -Werror -O2 \
+            -isysroot "$SDK" -target arm64-apple-macos14.0 \
+            -framework IOKit -framework CoreFoundation -framework Security -lbsm \
+            -o /tmp/sino-smcwrite-ci Sources/smcwrite.c
+          rm -f /tmp/sino-smcwrite-ci
+
+      - name: Swift typecheck
+        run: |
+          swiftc -typecheck -parse-as-library -module-name Sino \
+            -target arm64-apple-macos14.0 \
+            -sdk "$(xcrun --show-sdk-path)" \
+            -import-objc-header Sources/Bridging.h \
+            Sources/*.swift
+
+      - name: Unit tests
+        run: ./tests.sh

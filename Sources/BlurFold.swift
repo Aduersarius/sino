@@ -26,8 +26,7 @@ final class BlurFold {
     func show(angle: Double, working: Double, tuning: FoldTuning) -> Bool {
         guard SkyLightBlur.isAvailable else { return false }
         guard panels.isEmpty else { return true }
-        fadeOut?.cancel(); fadeOut = nil
-        fadeTimer?.invalidate(); fadeTimer = nil
+        finishFade()
         for screen in NSScreen.screens {
             let panel = NSPanel(contentRect: screen.frame,
                                 styleMask: [.borderless, .nonactivatingPanel],
@@ -90,6 +89,8 @@ final class BlurFold {
                 SkyLightBlur.setRadius(Int32(panel.windowNumber), 0)
                 panel.orderOut(nil)
             }
+            self?.fadeTimer = nil
+            self?.fadeOut = nil
             self?.fading.removeAll { fading in items.contains { $0 === fading } }
             foldLog("blur hidden")
         }

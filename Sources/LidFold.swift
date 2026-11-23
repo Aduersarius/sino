@@ -31,6 +31,7 @@ final class LidFold {
     private var nilSince: Date?
     private var nilDrop: DispatchWorkItem?
     private var idleHide: DispatchWorkItem?
+    private var settleCheck: DispatchWorkItem?
     private var framesRunning = false
     private var reportInterval: Double = 0
     private var revealing = false
@@ -97,7 +98,6 @@ final class LidFold {
         if Prefs.shared.foldMode == "fold" {
             DesktopCapture.warm()
             FoldOverlay.prewarm()
-            if DesktopCapture.hasBuiltInDisplay { LiveDesktop.shared.start() }
         }
         wakeObs = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
@@ -146,6 +146,7 @@ final class LidFold {
     private func cancelTimers() {
         nilDrop?.cancel(); nilDrop = nil
         idleHide?.cancel(); idleHide = nil
+        settleCheck?.cancel(); settleCheck = nil
         nilSince = nil
     }
 
@@ -272,12 +273,37 @@ final class LidFold {
         // A start angle above the lid's rest means the idle branch never fires; release once the
         // lid has genuinely opened and stopped.
         let sinceRise = Date().timeIntervalSince(risingAt)
-        let settledOpen = sinceRise > 0.3 && angle >= troughAngle + 3 && angle >= peakAngle - 0.75
-        if settledOpen, angle < working - 0.5 {
-            foldLog("lid settled open at \(Int(angle)) deg, revealing desktop")
-            reveal()
+        let nearPeak = angle >= troughAngle + 3 && angle >= peakAngle - 0.75
+        if nearPeak, angle < working - 0.5 {
+            if sinceRise > 0.3 {
+                settleCheck?.cancel(); settleCheck = nil
+                foldLog("lid settled open at \(Int(angle)) deg, revealing desktop")
+                reveal()
+            } else if risingAt != .distantPast {
+                scheduleSettleCheck(after: max(0.05, 0.32 - sinceRise))
+            }
+        } else {
+            settleCheck?.cancel(); settleCheck = nil
         }
         // No direct draw here: the 60 Hz pump owns shownAngle and easing, fed by targetAngle.
+    }
+
+    private func scheduleSettleCheck(after delay: TimeInterval) {
+        settleCheck?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.enabled, self.showing, !self.revealing else { return }
+            self.settleCheck = nil
+            let sinceRise = Date().timeIntervalSince(self.risingAt)
+            if sinceRise > 0.3,
+               self.lastAngle >= self.troughAngle + 3,
+               self.lastAngle >= self.peakAngle - 0.75,
+               self.lastAngle < self.working - 0.5 {
+                foldLog("lid settled open at \(Int(self.lastAngle)) deg, revealing desktop")
+                self.reveal()
+            }
+        }
+        settleCheck = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     /// 60 Hz interpolation between sensor reports, only while the lid is moving. The timer stops
@@ -396,6 +422,7 @@ final class LidFold {
     }
 
     private func reveal() {
+        settleCheck?.cancel(); settleCheck = nil
         guard idleHide == nil, !revealing else { return }
         if let until = previewingUntil, Date() < until { return }
         // Blur has no frame of its own to ease back: the compositor is already showing the live
@@ -429,11 +456,7 @@ final class LidFold {
     // MARK: Capture
 
     private func stage() {
-        guard !Prefs.shared.foldBlurOnly, DesktopCapture.hasBuiltInDisplay else { return }
-        if NSScreen.screens.count <= 1 {
-            staging = true          // the persistent stream supplies the frame; nothing to stage
-            return
-        }
+        guard Prefs.shared.foldMode == "fold", DesktopCapture.hasBuiltInDisplay else { return }
         staging = true
         Task { @MainActor in
             defer { staging = false }
@@ -670,6 +693,7 @@ final class LidFold {
         stopFrames()
         staging = false
         idleHide?.cancel(); idleHide = nil
+        settleCheck?.cancel(); settleCheck = nil
         if showing {
             let ms = Int(Date().timeIntervalSince(gestureStart) * 1000)
             foldLog(String(format: "hidden at %d deg — %d/%d frames over %d ms, %d changes, %d dup, avg Δ %.0f ms",

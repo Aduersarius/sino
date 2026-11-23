@@ -79,6 +79,8 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
     private var hoverMon: Any?
     var settingsWC: NSWindowController?
     var onboardingWC: NSWindowController?
+    private var settingsCloseObs: NSObjectProtocol?
+    private var onboardingCloseObs: NSObjectProtocol?
     @Published var dropOpen = false
     private var ignoreClicksUntil = Date.distantPast
     private var lastDark = false
@@ -469,6 +471,25 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
                         self.fanCtlError = "Fan helper did not authorize or start."
                     }
                 }
+            }
+        }
+    }
+
+    func installFanHelper() {
+        guard !fanCtlBusy else { return }
+        fanCtlError = nil
+        fanCtlBusy = true
+        fanQueue.async { [weak self] in
+            sino_fan_ctl_close()
+            let ok = FanCtl.install() && sino_fan_ctl_open() == 0
+                && sino_fan_ctl_version() >= SINO_HELPER_VERSION
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.fanCtlBusy = false
+                if !ok {
+                    self.fanCtlError = "Fan helper did not authorize or start."
+                }
+                self.objectWillChange.send()
             }
         }
     }
@@ -960,7 +981,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func refreshLowPowerMode() {
-        lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled || PMSetHelper.isLowPowerMode
+        lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     /// Explicit setter for the lid-close rule; same guard and background call as the toggle.
@@ -970,10 +991,10 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         lowPowerMode = on
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = PMSetHelper.setLowPowerMode(on)
+            let actual = ok ? PMSetHelper.readLowPowerMode() : ProcessInfo.processInfo.isLowPowerModeEnabled
             DispatchQueue.main.async {
                 self?.lpmBusy = false
-                self?.refreshLowPowerMode()
-                if !ok { self?.lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled }
+                self?.lowPowerMode = actual
             }
         }
     }
@@ -985,10 +1006,10 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         lowPowerMode = next
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = PMSetHelper.setLowPowerMode(next)
+            let actual = ok ? PMSetHelper.readLowPowerMode() : ProcessInfo.processInfo.isLowPowerModeEnabled
             DispatchQueue.main.async {
                 self?.lpmBusy = false
-                self?.refreshLowPowerMode()
-                if !ok { self?.lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled }
+                self?.lowPowerMode = actual
             }
         }
     }
@@ -1236,9 +1257,9 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         ))
     }
 
-    @objc func mouseEntered(with event: NSEvent) { pickHover() }
-    @objc func mouseExited(with event: NSEvent) { pickHover() }
-    @objc func mouseMoved(with event: NSEvent) { pickHover() }
+    @objc(mouseEntered:) func mouseEntered(with event: NSEvent) { pickHover() }
+    @objc(mouseExited:) func mouseExited(with event: NSEvent) { pickHover() }
+    @objc(mouseMoved:) func mouseMoved(with event: NSEvent) { pickHover() }
 
     func stopHoverMon() {
         if let hoverMon { NSEvent.removeMonitor(hoverMon) }
@@ -1337,7 +1358,12 @@ final class SettingsWindow: NSWindow {
             w.setContentSize(NSSize(width: 640, height: 680))
             w.center()
             settingsWC = NSWindowController(window: w)
-            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            if let obs = settingsCloseObs { NotificationCenter.default.removeObserver(obs) }
+            settingsCloseObs = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                if let obs = self?.settingsCloseObs {
+                    NotificationCenter.default.removeObserver(obs)
+                    self?.settingsCloseObs = nil
+                }
                 self?.hideDrop()
                 self?.settingsWC = nil
                 if self?.onboardingWC == nil {
@@ -1366,7 +1392,12 @@ final class SettingsWindow: NSWindow {
             w.setContentSize(NSSize(width: 480, height: 430))
             w.center()
             onboardingWC = NSWindowController(window: w)
-            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            if let obs = onboardingCloseObs { NotificationCenter.default.removeObserver(obs) }
+            onboardingCloseObs = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                if let obs = self?.onboardingCloseObs {
+                    NotificationCenter.default.removeObserver(obs)
+                    self?.onboardingCloseObs = nil
+                }
                 self?.prefs.setHasCompletedOnboarding(true)
                 self?.onboardingWC = nil
                 if self?.settingsWC == nil {
@@ -1381,6 +1412,10 @@ final class SettingsWindow: NSWindow {
 
     func closeOnboarding() {
         prefs.setHasCompletedOnboarding(true)
+        if let obs = onboardingCloseObs {
+            NotificationCenter.default.removeObserver(obs)
+            onboardingCloseObs = nil
+        }
         onboardingWC?.close()
         onboardingWC = nil
         if settingsWC == nil {
@@ -1470,21 +1505,24 @@ final class ExtraView: NSView {
 
     // ponytail: name/% stack; battery = Stats xl 26×14, width 30 either way
     private let gap: CGFloat = 2
-    private var labelFont: NSFont { .systemFont(ofSize: 8, weight: .regular) }
-    private var valueFont: NSFont { .monospacedDigitSystemFont(ofSize: 12, weight: .regular) }
-    private var labelAttrs: [NSAttributedString.Key: Any] {
-        [.font: labelFont, .foregroundColor: NSColor.labelColor]
-    }
-    private var valueAttrs: [NSAttributedString.Key: Any] {
-        [.font: valueFont, .foregroundColor: NSColor.labelColor]
-    }
+    private let labelFont: NSFont = .systemFont(ofSize: 8, weight: .regular)
+    private let valueFont: NSFont = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private lazy var labelAttrs: [NSAttributedString.Key: Any] = [
+        .font: labelFont, .foregroundColor: NSColor.labelColor
+    ]
+    private lazy var valueAttrs: [NSAttributedString.Key: Any] = [
+        .font: valueFont, .foregroundColor: NSColor.labelColor
+    ]
 
-    private var netFont: NSFont { .monospacedDigitSystemFont(ofSize: 10, weight: .medium) }
-    private var netAttrs: [NSAttributedString.Key: Any] {
-        [.font: netFont, .foregroundColor: NSColor.labelColor]
-    }
+    private let netFont: NSFont = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+    private lazy var netAttrs: [NSAttributedString.Key: Any] = [
+        .font: netFont, .foregroundColor: NSColor.labelColor
+    ]
     private let netUpColor = NSColor(srgbRed: 1, green: 0.38, blue: 0.38, alpha: 1)
     private let netDownColor = NSColor(srgbRed: 0.35, green: 0.80, blue: 0.95, alpha: 1)
+    private lazy var pctValueWidth: CGFloat = ("100%" as NSString).size(withAttributes: valueAttrs).width
+    private lazy var fanValueWidth: CGFloat = ("99999" as NSString).size(withAttributes: valueAttrs).width
+    private var labelWidthCache: [String: CGFloat] = [:]
 
     private func netLine(_ s: String, up: Bool) -> NSAttributedString {
         let a = NSMutableAttributedString(string: s, attributes: netAttrs)
@@ -1498,12 +1536,14 @@ final class ExtraView: NSView {
         if c.isCat { return 21 }
         if c.batteryFrac != nil { return 30 }
         if c.isNet { return 66 }
-        let lw = (c.label as NSString).size(withAttributes: labelAttrs).width
-        if c.label == "FAN" {
-            let fw = ("99999" as NSString).size(withAttributes: valueAttrs).width
-            return ceil(max(lw, fw) + 2)
+        let lw: CGFloat
+        if let cached = labelWidthCache[c.label] {
+            lw = cached
+        } else {
+            lw = (c.label as NSString).size(withAttributes: labelAttrs).width
+            labelWidthCache[c.label] = lw
         }
-        let vw = ("100%" as NSString).size(withAttributes: valueAttrs).width
+        let vw = c.label == "FAN" ? fanValueWidth : pctValueWidth
         return ceil(max(lw, vw) + 2)
     }
 
@@ -4911,7 +4951,9 @@ enum PMSetHelper {
     }
 
     static var isSleepDisabled: Bool { pmsetFlag("SleepDisabled") }
-    static var isLowPowerMode: Bool {
+    static var isLowPowerMode: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    /// Off-main authoritative check used right after toggling Low Power Mode via `pmset`.
+    static func readLowPowerMode() -> Bool {
         ProcessInfo.processInfo.isLowPowerModeEnabled || pmsetFlag("lowpowermode")
     }
 
@@ -4921,18 +4963,13 @@ enum PMSetHelper {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         proc.arguments = ["-g"]
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            proc.waitUntilExit()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
             guard let str = String(data: data, encoding: .utf8) else { return false }
-            for line in str.components(separatedBy: .newlines) {
-                let t = line.trimmingCharacters(in: .whitespaces)
-                guard t.lowercased().hasPrefix(key.lowercased()) else { continue }
-                let parts = t.split(whereSeparator: { $0.isWhitespace })
-                if parts.count >= 2, parts[1] == "1" { return true }
-            }
+            return PMSetParser.parseFlag(key, from: str)
         } catch {}
         return false
     }

@@ -5,6 +5,7 @@ import MetalKit
 /// Modelled on Still's DesktopOverlay: statusBar+1, joined to all spaces, capture-excluded.
 final class FoldOverlay {
     private var layers: [(panel: NSPanel, surface: FoldSurfaceView)] = []
+    private var fading: [(panel: NSPanel, surface: FoldSurfaceView)] = []
     private(set) var lastError: String?
 
     var isShowing: Bool { !layers.isEmpty }
@@ -40,6 +41,7 @@ final class FoldOverlay {
             let surface = FoldSurfaceView(shaderSource: source)
             if let error = surface.setupError {
                 lastError = error
+                removeLayers()
                 throw NSError(domain: "Sino", code: 2, userInfo: [NSLocalizedDescriptionKey: error])
             }
             let panel = NSPanel(contentRect: shot.screen.frame,
@@ -88,19 +90,38 @@ final class FoldOverlay {
     /// Fades the frozen frame out before removing it, so a stale or point-size last frame blends
     /// into the live desktop instead of snapping to it.
     func hide(fade: TimeInterval = 0) {
+        retireFading()
         guard fade > 0, !layers.isEmpty else { removeLayers(); return }
-        let panels = layers.map(\.panel)
+        let outgoing = layers
         layers.removeAll()
+        for layer in outgoing { layer.surface.prepareForHide() }
+        fading.append(contentsOf: outgoing)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = fade
-            for panel in panels { panel.animator().alphaValue = 0 }
-        } completionHandler: {
-            for panel in panels { panel.orderOut(nil) }
+            for layer in outgoing { layer.panel.animator().alphaValue = 0 }
+        } completionHandler: { [weak self] in
+            for layer in outgoing {
+                layer.panel.orderOut(nil)
+                layer.surface.removeFromSuperview()
+            }
+            self?.fading.removeAll { item in outgoing.contains { $0.panel === item.panel } }
         }
     }
 
+    private func retireFading() {
+        guard !fading.isEmpty else { return }
+        for layer in fading {
+            layer.surface.prepareForHide()
+            layer.panel.orderOut(nil)
+            layer.surface.removeFromSuperview()
+        }
+        fading.removeAll()
+    }
+
     private func removeLayers() {
+        retireFading()
         for layer in layers {
+            layer.surface.prepareForHide()
             layer.panel.orderOut(nil)
             layer.surface.removeFromSuperview()
         }

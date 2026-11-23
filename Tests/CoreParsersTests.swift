@@ -67,7 +67,15 @@ struct CoreParsersTests {
             check(false, "failed to write tempFile: \(error)")
         }
 
-        // PMSetParser: isValidPosixUsername (goes into sudoers)
+        // PMSetParser: parseFlag and isValidPosixUsername
+        let pmsetSample = """
+        System-wide power settings:
+         SleepDisabled\t\t1
+         lowpowermode         0
+        """
+        check(PMSetParser.parseFlag("SleepDisabled", from: pmsetSample), "parseFlag detects SleepDisabled = 1")
+        check(!PMSetParser.parseFlag("lowpowermode", from: pmsetSample), "parseFlag detects lowpowermode = 0")
+        check(!PMSetParser.parseFlag("missingkey", from: pmsetSample), "parseFlag returns false for absent key")
         check(PMSetParser.isValidPosixUsername("lov3u"), "lov3u is a valid user name")
         check(!PMSetParser.isValidPosixUsername("a b"), "user name with space is invalid")
         check(!PMSetParser.isValidPosixUsername("x;rm"), "user name with ';' is invalid")
