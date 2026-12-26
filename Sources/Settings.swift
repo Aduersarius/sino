@@ -114,8 +114,9 @@ final class Prefs: ObservableObject {
         ],
         "net": [
             ("chart", "Bandwidth & Chart", "network"),
-            ("wifi", "Wi-Fi Details", "wifi"),
+            ("vpn", "VPN", "lock.shield"),
             ("addresses", "Addresses & Geo", "globe"),
+            ("wifi", "Wi-Fi", "wifi"),
             ("topProc", "Top Process", "square.grid.2x2")
         ],
         "fans": [
@@ -1143,6 +1144,7 @@ struct SettingsRoot: View {
         case "drop": return ("Dropdown", "rectangle.split.2x1", Color(red: 0.62, green: 0.35, blue: 0.95))
         case "toolbar": return ("Toolbar", "menubar.dock.rectangle", Color(red: 0.95, green: 0.55, blue: 0.15))
         case "fans": return ("Fans", "fan", Color(red: 0.20, green: 0.72, blue: 0.78))
+        case "vpn": return ("VPN", "lock.shield.fill", Color(red: 0.16, green: 0.62, blue: 0.44))
         case "awake": return ("Sleep Prevention", "cup.and.saucer.fill", Color(red: 0.80, green: 0.36, blue: 0.20))
         case "about": return ("About", "info.circle.fill", Color(red: 0.20, green: 0.52, blue: 0.96))
         default: return ("General", "gearshape.fill", Color(red: 0.55, green: 0.55, blue: 0.58))
@@ -1215,6 +1217,7 @@ struct SettingsRoot: View {
         case "drop": dropdownPage
         case "toolbar": toolbarPage
         case "fans": fansPage
+        case "vpn": VpnSettingsView(vpn: VpnManager.shared, dark: dark)
         case "awake": awakePage
         case "about": aboutPage
         default: generalPage
@@ -1821,6 +1824,7 @@ struct SettingsRoot: View {
             nav("drop", "Dropdown", "rectangle.split.2x1", Color(red: 0.62, green: 0.35, blue: 0.95))
             nav("toolbar", "Toolbar", "menubar.dock.rectangle", Color(red: 0.95, green: 0.55, blue: 0.15))
             nav("fans", "Fans", "fan", Color(red: 0.20, green: 0.72, blue: 0.78))
+            nav("vpn", "VPN", "lock.shield.fill", Color(red: 0.16, green: 0.62, blue: 0.44))
             nav("awake", "Sleep Prevention", "cup.and.saucer.fill", Color(red: 0.80, green: 0.36, blue: 0.20))
             nav("about", "About", "info.circle.fill", Color(red: 0.20, green: 0.52, blue: 0.96))
             Spacer(minLength: 0)

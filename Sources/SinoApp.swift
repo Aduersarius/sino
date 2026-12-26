@@ -201,7 +201,9 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
             self?.stopAwake(resetPMSet: true, sync: true, keepPersisted: true, reason: "terminate",
                             forceReset: true)
             self?.releaseFans(sync: true)
+            VpnManager.shared.stopSync()
         }
+        _ = VpnManager.shared
         syncLidFold()
         if prefs.awakeActive {
             // A timed session must not come back as indefinite: resume only what is left of it,
@@ -2754,6 +2756,7 @@ struct Dashboard: View {
                 }
                 NetChart(up: snap.netOutHistory, down: snap.netInHistory)
                     .frame(height: 36)
+                VpnNetStatusStrip(vpn: VpnManager.shared, pal: pal)
             }
         case "fans":
             if !snap.fans.isEmpty {
@@ -2875,7 +2878,7 @@ struct Dashboard: View {
                     }
                 case .net:
                     VStack(spacing: 4) {
-                        ForEach(app.prefs.sideOrder["net"] ?? ["chart", "wifi", "addresses", "topProc"], id: \.self) { sec in
+                        ForEach(app.prefs.sideOrder["net"] ?? ["chart", "vpn", "addresses", "wifi", "topProc"], id: \.self) { sec in
                             if app.prefs.isSideVisible("net", sec) {
                                 netSection(sec)
                             }
@@ -3232,59 +3235,33 @@ struct Dashboard: View {
             }
         case "wifi":
             if snap.wifi {
-                Card("WI-FI DETAILS", "wifi", pal) {
+                Card("WI-FI", "wifi", pal) {
                     if snap.netSSID != "—" {
-                        GeoInfoRow(icon: "network", title: "Network Name", value: snap.netSSID)
+                        GeoInfoRow(icon: "wifi", title: "Network", value: snap.netSSID)
                     }
-                    if snap.netBSSID != "—" {
-                        GeoInfoRow(icon: "point.3.filled.connected.trianglepath.dotted", title: "BSSID", value: snap.netBSSID)
+                    let linkParts: [String] = [
+                        snap.netRSSI != 0 ? "\(snap.netRSSI) dBm" : nil,
+                        snap.netTxRate > 0 ? "\(Int(round(snap.netTxRate))) Mbps" : nil
+                    ].compactMap { $0 }
+                    if !linkParts.isEmpty {
+                        GeoInfoRow(icon: "waveform", title: "Link", value: linkParts.joined(separator: " · "))
                     }
-                    if snap.netRSSI != 0 {
-                        let signalText = snap.netNoise != 0 ? "\(snap.netRSSI) dBm (Noise: \(snap.netNoise) dBm)" : "\(snap.netRSSI) dBm"
-                        GeoInfoRow(icon: "waveform", title: "RSSI", value: signalText)
-                    }
-                    if snap.netChannel != "—" {
-                        GeoInfoRow(icon: "antenna.radiowaves.left.and.right", title: "Channel", value: snap.netChannel)
-                    }
-                    if snap.netStandard != "—" {
-                        GeoInfoRow(icon: "dot.radiowaves.left.and.right", title: "Standard", value: snap.netStandard)
-                    }
-                    if snap.netTxRate > 0 {
-                        GeoInfoRow(icon: "arrow.up.right.circle", title: "Transmit Rate", value: "\(Int(round(snap.netTxRate))) Mbps")
-                    }
-                    GeoInfoRow(icon: "cable.connector", title: "Interface", value: snap.netInterface)
                 }
             }
         case "addresses":
             Card("ADDRESSES", "globe", pal) {
-                GeoInfoRow(icon: "info.circle", title: "Local IPv4", value: snap.netIPv4)
-                GeoInfoRow(icon: "globe", title: "Public IPv4", value: snap.netGeo.publicIPv4 != "—" ? snap.netGeo.publicIPv4 : snap.publicIP)
+                let pubIP = snap.netGeo.publicIPv4 != "—" ? snap.netGeo.publicIPv4 : snap.publicIP
+                GeoInfoRow(icon: "globe", title: "Public IP", value: pubIP)
                 if snap.netGeo.location != "—" {
-                    GeoInfoRow(icon: "map", title: "Location", value: snap.netGeo.location)
+                    let locParts = snap.netGeo.location
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty && !$0.uppercased().hasPrefix("ZIP:") }
+                    let shortLoc = locParts.count >= 3 ? "\(locParts[0]), \(locParts[2])" : locParts.joined(separator: ", ")
+                    GeoInfoRow(icon: "mappin.and.ellipse", title: "Location", value: shortLoc)
                 }
-                if snap.netGeo.geoCoordinates != "—" {
-                    GeoInfoRow(icon: "mappin.and.ellipse", title: "GeoCoordinates", value: snap.netGeo.geoCoordinates)
-                }
-                if snap.netGeo.timezone != "—" {
-                    GeoInfoRow(icon: "clock", title: "Timezone", value: snap.netGeo.timezone)
-                }
-                if snap.netGeo.asName != "—" {
-                    GeoInfoRow(icon: "point.3.filled.connected.trianglepath.dotted", title: "AS", value: snap.netGeo.asName)
-                }
-                if snap.netGeo.isp != "—" {
-                    GeoInfoRow(icon: "antenna.radiowaves.left.and.right", title: "ISP", value: snap.netGeo.isp)
-                }
-                if snap.netGeo.organization != "—" {
-                    GeoInfoRow(icon: "building.2", title: "Organization", value: snap.netGeo.organization)
-                }
-                if snap.netRouter != "—" {
-                    Divider().padding(.vertical, 1)
-                    HStack {
-                        Text("Router").font(Palette.tiny).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(snap.netRouter).font(Palette.tiny.monospaced()).foregroundStyle(.secondary)
-                    }
-                }
+                GeoInfoRow(icon: "info.circle", title: "Local IP", value: snap.netIPv4)
             } headerTrailing: {
                 Button {
                     guard !app.fetchingIP else { return }
@@ -3304,6 +3281,8 @@ struct Dashboard: View {
                 .buttonStyle(.plain)
                 .help("Refresh Public IP & Geolocation")
             }
+        case "vpn":
+            VpnDetailCard(vpn: VpnManager.shared, pal: pal)
         case "topProc":
             if snap.netTopName != "—" {
                 Card("TOP PROCESS", "square.grid.2x2", pal) {
