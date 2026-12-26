@@ -12,7 +12,7 @@ swiftc -O "$ROOT/Sources/FoldCore.swift" "$ROOT/Tests/FoldCoreTests.swift" -o "$
 swiftc -O "$ROOT/Sources/CoreParsers.swift" "$ROOT/Tests/CoreParsersTests.swift" -o "$TMP/coreparsers"
 "$TMP/coreparsers"
 
-swiftc -O "$ROOT/Sources/VpnCore.swift" "$ROOT/Tests/VpnCoreTests.swift" -o "$TMP/vpncore"
+swiftc -O "$ROOT/Sources/VPN/VpnCore.swift" "$ROOT/Tests/VpnCoreTests.swift" -o "$TMP/vpncore"
 "$TMP/vpncore"
 
 cc -Wall -Wextra -Werror -O2 \

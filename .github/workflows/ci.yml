@@ -32,7 +32,7 @@ jobs:
             -target arm64-apple-macos14.0 \
             -sdk "$(xcrun --show-sdk-path)" \
             -import-objc-header Sources/Bridging.h \
-            Sources/*.swift
+            Sources/*.swift Sources/*/*.swift
 
       - name: Unit tests
         run: ./tests.sh

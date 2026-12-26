@@ -56,16 +56,16 @@ final class VpnManager: ObservableObject {
     @Published var ruleError: String? = nil
 
     // All mutable runtime process state below is accessed strictly on `queue`.
-    private let queue = DispatchQueue(label: "com.lov3u.sino.vpn", qos: .userInitiated)
-    private var proc: Process?
-    private var logHandle: FileHandle?
-    private var tunPID: pid_t?
-    private var stopping = false
+    let queue = DispatchQueue(label: "com.lov3u.sino.vpn", qos: .userInitiated)
+    var proc: Process?
+    var logHandle: FileHandle?
+    var tunPID: pid_t?
+    var stopping = false
     // Main-thread probe scheduling state.
-    private var probeTimer: Timer?
-    private var probeInFlight = false
+    var probeTimer: Timer?
+    var probeInFlight = false
 
-    private struct PersistedState: Codable {
+    struct PersistedState: Codable {
         var subscriptionURL: String
         var nodes: [VpnNode]
     }
@@ -76,13 +76,13 @@ final class VpnManager: ObservableObject {
     var geoIPURL: URL { binDir.appendingPathComponent("geoip.dat") }
     var geoSiteURL: URL { binDir.appendingPathComponent("geosite.dat") }
     var rulesURL: URL { appSupportDir.appendingPathComponent("vpn-rules.json") }
-    private var stateURL: URL { appSupportDir.appendingPathComponent("vpn-state.json") }
-    private var configURL: URL { appSupportDir.appendingPathComponent("vpn-config.json") }
-    private var backupURL: URL { appSupportDir.appendingPathComponent("vpn-proxy-backup.json") }
-    private var proxyLogURL: URL { appSupportDir.appendingPathComponent("vpn-xray-proxy.log") }
-    private var tunLogURL: URL { appSupportDir.appendingPathComponent("vpn-xray-tun.log") }
-    private var proxyPidURL: URL { appSupportDir.appendingPathComponent("vpn-proxy.pid") }
-    private var tunPidURL: URL { appSupportDir.appendingPathComponent("vpn-tun.pid") }
+    var stateURL: URL { appSupportDir.appendingPathComponent("vpn-state.json") }
+    var configURL: URL { appSupportDir.appendingPathComponent("vpn-config.json") }
+    var backupURL: URL { appSupportDir.appendingPathComponent("vpn-proxy-backup.json") }
+    var proxyLogURL: URL { appSupportDir.appendingPathComponent("vpn-xray-proxy.log") }
+    var tunLogURL: URL { appSupportDir.appendingPathComponent("vpn-xray-tun.log") }
+    var proxyPidURL: URL { appSupportDir.appendingPathComponent("vpn-proxy.pid") }
+    var tunPidURL: URL { appSupportDir.appendingPathComponent("vpn-tun.pid") }
 
     var selectedNode: VpnNode? {
         nodes.first { $0.id == selectedNodeId } ?? nodes.first
@@ -98,7 +98,7 @@ final class VpnManager: ObservableObject {
         return "Disconnected"
     }
 
-    private init() {
+    init() {
         let d = UserDefaults.standard
         enabled = d.object(forKey: "sino.vpn.enabled") as? Bool ?? false
         mode = VpnMode(rawValue: d.string(forKey: "sino.vpn.mode") ?? "smart") ?? .smart
@@ -121,19 +121,19 @@ final class VpnManager: ObservableObject {
 
     // MARK: - Files & Setup
 
-    private func ensureDirectories() {
+    func ensureDirectories() {
         let fm = FileManager.default
         try? fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? fm.createDirectory(at: binDir, withIntermediateDirectories: true)
     }
 
-    private func writePrivate(_ data: Data, to url: URL) throws {
+    func writePrivate(_ data: Data, to url: URL) throws {
         ensureDirectories()
         try data.write(to: url, options: .atomic)
         chmod(url.path, 0o600)
     }
 
-    private func loadState() {
+    func loadState() {
         if let data = try? Data(contentsOf: stateURL),
            let state = try? JSONDecoder().decode(PersistedState.self, from: data) {
             subscriptionURL = state.subscriptionURL
@@ -152,7 +152,7 @@ final class VpnManager: ObservableObject {
         ruleError = nil
     }
 
-    private func persistRules() {
+    func persistRules() {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
@@ -211,7 +211,7 @@ final class VpnManager: ObservableObject {
         saveState()
     }
 
-    private func saveState() {
+    func saveState() {
         let state = PersistedState(subscriptionURL: subscriptionURL, nodes: nodes)
         if let data = try? JSONEncoder().encode(state) {
             try? writePrivate(data, to: stateURL)
@@ -263,7 +263,7 @@ final class VpnManager: ObservableObject {
         }
     }
 
-    private func baseEnv() -> [String: String] {
+    func baseEnv() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         env["GODEBUG"] = "multipathtcp=0"
         env["XRAY_LOCATION_ASSET"] = binDir.path
@@ -458,7 +458,7 @@ final class VpnManager: ObservableObject {
         }
     }
 
-    private func startProxy(rules: VpnRules, applyProxy: Bool, service: String) {
+    func startProxy(rules: VpnRules, applyProxy: Bool, service: String) {
         ensureDirectories()
         FileManager.default.createFile(atPath: proxyLogURL.path, contents: Data(), attributes: [.posixPermissions: 0o600])
         let handle = try? FileHandle(forWritingTo: proxyLogURL)
@@ -540,7 +540,7 @@ final class VpnManager: ObservableObject {
         }
     }
 
-    private func startTun() {
+    func startTun() {
         let binEsc = Self.shellQuote(xrayURL.path)
         let cfgEsc = Self.shellQuote(configURL.path)
         let logEsc = Self.shellQuote(tunLogURL.path)
@@ -618,7 +618,7 @@ final class VpnManager: ObservableObject {
         }
     }
 
-    private func terminateProxyProcessSync() {
+    func terminateProxyProcessSync() {
         if let p = proc {
             proc = nil
             if p.isRunning {
@@ -639,7 +639,7 @@ final class VpnManager: ObservableObject {
     }
 
     /// Returns `true` when no TUN process remains running (or PID file is absent/stale).
-    private func stopTunSync(interactive: Bool) -> Bool {
+    func stopTunSync(interactive: Bool) -> Bool {
         var pid = tunPID
         if pid == nil, let raw = try? String(contentsOf: tunPidURL, encoding: .utf8) {
             pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -677,13 +677,13 @@ final class VpnManager: ObservableObject {
         return true
     }
 
-    private func isProcessAlive(_ pid: pid_t) -> Bool {
+    func isProcessAlive(_ pid: pid_t) -> Bool {
         guard pid > 1 else { return false }
         if kill(pid, 0) == 0 { return true }
         return errno == EPERM
     }
 
-    private func isPidAlive(from url: URL) -> Bool {
+    func isPidAlive(from url: URL) -> Bool {
         guard let raw = try? String(contentsOf: url, encoding: .utf8),
               let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return false
@@ -691,13 +691,13 @@ final class VpnManager: ObservableObject {
         return isProcessAlive(pid)
     }
 
-    private func isXrayProcess(_ pid: pid_t) -> Bool {
+    func isXrayProcess(_ pid: pid_t) -> Bool {
         let check = runSync("/bin/ps", ["-p", "\(pid)", "-o", "comm="])
         let comm = check.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         return comm.hasSuffix("/xray") || comm == "xray"
     }
 
-    private func cleanupStaleProxyProcessSync() {
+    func cleanupStaleProxyProcessSync() {
         guard let raw = try? String(contentsOf: proxyPidURL, encoding: .utf8),
               let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
               pid > 1 else {
@@ -717,7 +717,7 @@ final class VpnManager: ObservableObject {
         try? FileManager.default.removeItem(at: proxyPidURL)
     }
 
-    private func finishStartError(_ message: String) {
+    func finishStartError(_ message: String) {
         DispatchQueue.main.async {
             self.connected = false
             self.busy = false
@@ -727,7 +727,7 @@ final class VpnManager: ObservableObject {
 
     // MARK: - Probe
 
-    private func startProbeTimer() {
+    func startProbeTimer() {
         stopProbeTimer()
         let t = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
             self?.probeConnection(reportErrors: false)
@@ -736,7 +736,7 @@ final class VpnManager: ObservableObject {
         probeTimer = t
     }
 
-    private func stopProbeTimer() {
+    func stopProbeTimer() {
         probeTimer?.invalidate()
         probeTimer = nil
         probeInFlight = false
@@ -785,254 +785,5 @@ final class VpnManager: ObservableObject {
                 }
             }
         }.resume()
-    }
-
-    // MARK: - Crash Recovery & System Proxy Backup / Apply / Rollback
-
-    private func recoverStaleState() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.cleanupStaleProxyProcessSync()
-            if let err = self.restoreProxyIfNeededSync() {
-                DispatchQueue.main.async {
-                    self.lastError = "Recovered stale proxy failed: \(err)"
-                }
-            }
-            if self.isPidAlive(from: self.tunPidURL),
-               let raw = try? String(contentsOf: self.tunPidURL, encoding: .utf8),
-               let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                self.tunPID = pid
-                DispatchQueue.main.async {
-                    self.transport = .tun
-                    self.connected = true
-                    self.lastError = "Detected running TUN session from previous launch."
-                }
-            } else {
-                try? FileManager.default.removeItem(at: self.tunPidURL)
-            }
-        }
-    }
-
-    private func backupAndApplyProxySync(service: String, bypass: [String]) -> String? {
-        if !FileManager.default.fileExists(atPath: backupURL.path) {
-            let web = VpnProxyParser.parseEndpoint(runSync("/usr/sbin/networksetup", ["-getwebproxy", service]).stdout)
-            let sec = VpnProxyParser.parseEndpoint(runSync("/usr/sbin/networksetup", ["-getsecurewebproxy", service]).stdout)
-            let socks = VpnProxyParser.parseEndpoint(runSync("/usr/sbin/networksetup", ["-getsocksfirewallproxy", service]).stdout)
-            let bp = VpnProxyParser.parseBypassDomains(runSync("/usr/sbin/networksetup", ["-getproxybypassdomains", service]).stdout)
-
-            // Never record our own local proxy ports as the rollback baseline.
-            let isOwnWeb = web.server == "127.0.0.1" && web.port == httpPort
-            let isOwnSec = sec.server == "127.0.0.1" && sec.port == httpPort
-            let isOwnSocks = socks.server == "127.0.0.1" && socks.port == socksPort
-            let snap = VpnProxySnapshot(
-                service: service,
-                web: isOwnWeb ? VpnProxyEndpoint(enabled: false, server: "", port: 0) : web,
-                secureWeb: isOwnSec ? VpnProxyEndpoint(enabled: false, server: "", port: 0) : sec,
-                socks: isOwnSocks ? VpnProxyEndpoint(enabled: false, server: "", port: 0) : socks,
-                bypassDomains: (isOwnWeb || isOwnSec || isOwnSocks) ? [] : bp
-            )
-            do {
-                let data = try JSONEncoder().encode(snap)
-                try writePrivate(data, to: backupURL)
-            } catch {
-                return "Cannot persist proxy backup: \(error.localizedDescription)"
-            }
-        }
-
-        let cleanBypass = bypass.isEmpty ? ["Empty"] : bypass
-        let cmds: [[String]] = [
-            ["-setwebproxy", service, "127.0.0.1", "\(httpPort)"],
-            ["-setsecurewebproxy", service, "127.0.0.1", "\(httpPort)"],
-            ["-setsocksfirewallproxy", service, "127.0.0.1", "\(socksPort)"],
-            ["-setproxybypassdomains", service] + cleanBypass,
-            ["-setwebproxystate", service, "on"],
-            ["-setsecurewebproxystate", service, "on"],
-            ["-setsocksfirewallproxystate", service, "on"]
-        ]
-        for args in cmds {
-            let r = runSync("/usr/sbin/networksetup", args)
-            if r.code != 0 {
-                _ = restoreProxyIfNeededSync()
-                let msg = Self.lastNonEmptyLine(r.stderr.isEmpty ? r.stdout : r.stderr)
-                return msg.isEmpty ? "networksetup failed (\(args.first ?? ""))." : msg
-            }
-        }
-        return nil
-    }
-
-    /// Returns `nil` on success (or no backup present), or an error string keeping `backupURL` intact for retry.
-    private func restoreProxyIfNeededSync() -> String? {
-        guard FileManager.default.fileExists(atPath: backupURL.path) else { return nil }
-        guard let data = try? Data(contentsOf: backupURL),
-              let snap = try? JSONDecoder().decode(VpnProxySnapshot.self, from: data) else {
-            return "Unreadable proxy backup file."
-        }
-        let s = snap.service
-        var cmds: [[String]] = []
-        if !snap.web.server.isEmpty && snap.web.port > 0 {
-            cmds.append(["-setwebproxy", s, snap.web.server, "\(snap.web.port)"])
-        }
-        cmds.append(["-setwebproxystate", s, snap.web.enabled ? "on" : "off"])
-
-        if !snap.secureWeb.server.isEmpty && snap.secureWeb.port > 0 {
-            cmds.append(["-setsecurewebproxy", s, snap.secureWeb.server, "\(snap.secureWeb.port)"])
-        }
-        cmds.append(["-setsecurewebproxystate", s, snap.secureWeb.enabled ? "on" : "off"])
-
-        if !snap.socks.server.isEmpty && snap.socks.port > 0 {
-            cmds.append(["-setsocksfirewallproxy", s, snap.socks.server, "\(snap.socks.port)"])
-        }
-        cmds.append(["-setsocksfirewallproxystate", s, snap.socks.enabled ? "on" : "off"])
-
-        let restoreBypass = snap.bypassDomains.isEmpty ? ["Empty"] : snap.bypassDomains
-        cmds.append(["-setproxybypassdomains", s] + restoreBypass)
-
-        for args in cmds {
-            let r = runSync("/usr/sbin/networksetup", args)
-            if r.code != 0 {
-                let msg = Self.lastNonEmptyLine(r.stderr.isEmpty ? r.stdout : r.stderr)
-                return msg.isEmpty ? "networksetup \(args.first ?? "") failed (\(r.code))." : msg
-            }
-        }
-        try? FileManager.default.removeItem(at: backupURL)
-        return nil
-    }
-
-    // MARK: - Network Interface Detection
-
-    private func detectNetworkContext() {
-        queue.async { [weak self] in
-            _ = self?.detectNetworkContextSync()
-        }
-    }
-
-    @discardableResult
-    private func detectNetworkContextSync() -> (interface: String?, service: String) {
-        let iface = Self.detectPhysicalInterface(netstatOutput: runSync("/usr/sbin/netstat", ["-rn", "-f", "inet"]).stdout)
-        let svc = Self.serviceName(forDevice: iface, hardwarePortsOutput: runSync("/usr/sbin/networksetup", ["-listallhardwareports"]).stdout) ?? "Wi-Fi"
-        DispatchQueue.main.async {
-            self.activeInterface = iface
-            self.activeService = svc
-        }
-        return (iface, svc)
-    }
-
-    static func detectPhysicalInterface(netstatOutput: String) -> String? {
-        for line in netstatOutput.components(separatedBy: .newlines) {
-            let cols = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            guard cols.count >= 4, cols[0] == "default" else { continue }
-            let iface = cols[3]
-            if iface.hasPrefix("utun") || iface.hasPrefix("lo") || iface.hasPrefix("ppp") || iface.hasPrefix("ipsec") {
-                continue
-            }
-            if VpnConfigBuilder.isValidInterfaceName(iface) {
-                return iface
-            }
-        }
-        return nil
-    }
-
-    static func serviceName(forDevice device: String?, hardwarePortsOutput: String) -> String? {
-        guard let device, !device.isEmpty else { return nil }
-        var currentPort: String?
-        for line in hardwarePortsOutput.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("Hardware Port:") {
-                currentPort = trimmed.replacingOccurrences(of: "Hardware Port:", with: "").trimmingCharacters(in: .whitespaces)
-            } else if trimmed.hasPrefix("Device:") {
-                let dev = trimmed.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
-                if dev == device { return currentPort }
-            }
-        }
-        return nil
-    }
-
-    // MARK: - Helpers
-
-    private func waitForLocalPort(_ port: Int, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if stopping { return false }
-            if isPortOpen(port) { return true }
-            if let p = proc, !p.isRunning { return false }
-            usleep(100_000)
-        }
-        return false
-    }
-
-    private func isPortOpen(_ port: Int) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(port).bigEndian
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-        let res = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        return res == 0
-    }
-
-    private func readLogTail(_ url: URL) -> String {
-        guard let data = try? Data(contentsOf: url),
-              let text = String(data: data, encoding: .utf8) else { return "" }
-        return Self.lastNonEmptyLine(text)
-    }
-
-    private static func lastNonEmptyLine(_ text: String) -> String {
-        text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .last { !$0.isEmpty } ?? ""
-    }
-
-    private static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private static func appleScriptQuote(_ s: String) -> String {
-        let esc = s
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"" + esc + "\""
-    }
-
-    private func runSync(_ path: String, _ args: [String], env: [String: String]? = nil) -> (code: Int32, stdout: String, stderr: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        if let env { p.environment = env }
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = errPipe
-        do {
-            try p.run()
-            var outData = Data()
-            var errData = Data()
-            let group = DispatchGroup()
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                group.leave()
-            }
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                group.leave()
-            }
-            group.wait()
-            p.waitUntilExit()
-            return (
-                p.terminationStatus,
-                String(data: outData, encoding: .utf8) ?? "",
-                String(data: errData, encoding: .utf8) ?? ""
-            )
-        } catch {
-            return (-1, "", error.localizedDescription)
-        }
     }
 }

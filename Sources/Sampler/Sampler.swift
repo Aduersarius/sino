@@ -1,0 +1,750 @@
+import AppKit
+import Combine
+import CoreWLAN
+import Darwin
+import Foundation
+import IOKit
+import SystemConfiguration
+
+final class Sampler: ObservableObject {
+    @Published var snap = Snapshot()
+
+    var timer: Timer?
+    var prevTicks: [[UInt32]] = []
+    var prevProc: [pid_t: UInt64] = [:]
+    var prevProcAt = Date()
+    var history: [Double] = Array(repeating: 0, count: 48)
+    var cpuSamples = 0
+    let eCores: Int
+    let pCores: Int
+    let totalCores: Int
+    let timebaseNumer: UInt64
+    let timebaseDenom: UInt64
+    let pageSize: UInt64
+    let memSize: UInt64
+    var diskNameCached: String?
+    var prevDiskBytes: (UInt64, UInt64)?
+    var prevDiskAt = Date.distantPast
+    var ramHistory: [Double] = Array(repeating: 0, count: 48)
+    var fanHistory: [Double] = Array(repeating: 0, count: 48)
+    var diskReadHist: [Double] = Array(repeating: 0, count: 48)
+    var diskWriteHist: [Double] = Array(repeating: 0, count: 48)
+    var diskReadPeak = 0.0
+    var diskWritePeak = 0.0
+    var prevNetIn: UInt64 = 0
+    var prevNetOut: UInt64 = 0
+    var prevNetAt = Date()
+    var prevNetName = ""
+    var macCache: [String: String] = [:]
+    var identityCache: [String: (String, NSImage?)] = [:]
+    var prevEnergy: [pid_t: UInt64] = [:]
+    var ticks = 0
+    var lastProcsMs = 0.0
+    let dumping = CommandLine.arguments.contains("--dump")
+    var heavy = false
+    var trackTemps = false
+    let procQueue = DispatchQueue(label: "com.lov3u.sino.procs", qos: .utility)
+    var procBusy = false
+
+    struct RawProc {
+        let pid: pid_t
+        let rawPath: String?
+        let cpu: Double?
+        let mem: UInt64?
+        let energyW: Double?
+    }
+    var netInHist = Array(repeating: 0.0, count: 48)
+    var netOutHist = Array(repeating: 0.0, count: 48)
+    var netInPeak = 0.0
+    var netOutPeak = 0.0
+    var publicIP = "—"
+    var netGeo = NetworkGeo()
+    var publicIPAt = Date.distantPast
+    var publicIPBusy = false
+    var netTopName = "—"
+    var netTopIcon: NSImage?
+    var netTopBps = 0.0
+    var netTopBusy = false
+    var netTopAt = Date.distantPast
+    var prevNetProc: [pid_t: (UInt64, UInt64)] = [:]
+    var powerSrc: CFRunLoopSource?
+    var lastVolumesAt = Date.distantPast
+    var lastBattStaticAt = Date.distantPast
+    var lastRouterAt = Date.distantPast
+    var lastWifiMetaAt = Date.distantPast
+    var cachedSSID = "—"
+    var cachedBSSID = "—"
+    var cachedChannel = "—"
+    var cachedStandard = "—"
+    var gpuNameCached: String?
+    var gpuVendorCached: String?
+    var gpuCoresCached: Int?
+
+    init() {
+        eCores = sysctlInt("hw.perflevel1.logicalcpu") ?? 0
+        pCores = sysctlInt("hw.perflevel0.logicalcpu") ?? 0
+        let ncpu = sysctlInt("hw.ncpu") ?? (pCores + eCores)
+        totalCores = max(1, ncpu)
+        var tb = mach_timebase_info()
+        mach_timebase_info(&tb)
+        timebaseNumer = UInt64(max(1, tb.numer))
+        timebaseDenom = UInt64(max(1, tb.denom))
+        var ps: vm_size_t = 0
+        host_page_size(mach_host_self(), &ps)
+        pageSize = UInt64(ps)
+        memSize = sysctlU64("hw.memsize") ?? 1
+        _ = sino_smc_init()
+        tick()
+        timer = Timer.scheduledTimer(withTimeInterval: Prefs.shared.interval, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        let ptr = Unmanaged.passUnretained(self).toOpaque()
+        if let src = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            Unmanaged<Sampler>.fromOpaque(ctx).takeUnretainedValue().powerChanged()
+        }, ptr)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+            powerSrc = src
+        }
+        // ponytail: no Location prompt — SSID from CoreWLAN/SCDynamicStore/profiles
+    }
+
+    func setInterval(_ t: Double) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: max(0.25, t), repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+        if let powerSrc {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSrc, .commonModes)
+        }
+        sino_smc_shutdown()
+    }
+
+    func powerChanged() {
+        let apply = { [weak self] in
+            guard let self else { return }
+            var s = self.snap
+            self.sampleBattery(&s)
+            self.snap = s
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    func tick() {
+        var s = snap
+        sampleCPU(&s)
+        sampleRAM(&s)
+        sampleGPU(&s)
+        sampleDisk(&s)
+        sampleNet(&s)
+        sampleFans(&s)
+        sampleBattery(&s)
+        if dumping {
+            syncProcs(&s)
+            kickNetTop()
+        } else if heavy {
+            kickProcs()
+            kickNetTop()
+        } else {
+            s.processes = []
+            s.memProcesses = []
+            s.energyProcesses = []
+            s.netTopName = "—"
+            s.netTopIcon = nil
+            s.netTopBps = 0
+        }
+        snap = s
+        ticks += 1
+        if dumping, ticks >= 3 {
+            print("""
+            CPU user \(Int(s.cpuUser*100))% sys \(Int(s.cpuSystem*100))% cores \(s.cores.map { Int($0.usage*100) })
+            RAM \(s.ramUsed/1_048_576)MB / \(s.ramTotal/1_048_576)MB pressure \(Int(s.ramPressure*100))%
+            GPU \(s.gpuName) vendor \(s.gpuVendor) cores \(s.gpuCores) device \(Int(s.gpuUsage*100))% renderer \(Int(s.gpuRenderer*100))% tiler \(Int(s.gpuTiler*100))% inuse \(s.gpuMemUsed/1_048_576)MB alloc \(s.gpuMemAlloc/1_048_576)MB
+            Disk \(s.diskName) used \(Int(s.diskUsedPct*100))% avail \(s.diskAvail/1_000_000_000)GB
+            Net \(s.netName) \(s.mac) ↓\(Int(s.netIn)) ↑\(Int(s.netOut)) B/s pub \(s.publicIP) local \(s.netIPv4) ssid \(s.netSSID) peak↓\(Int(s.netInPeak)) peak↑\(Int(s.netOutPeak)) top \(s.netTopName) \(Int(s.netTopBps)) B/s hist \(s.netInHistory.count)
+            Fans \(s.fans.map { "\($0.name)=\(Int($0.rpm))" })
+            Batt \(Int(s.battCharge*100))% health \(Int(s.battHealth*100))% cycles \(s.battCycles) timeRem \(s.battMinutesRemaining)m charging \(s.charging)
+            Procs:
+            \(s.processes.map { "  \($0.name) \(Int($0.cpu*1000)/10)%" }.joined(separator: "\n"))
+            procs ms \(Int(lastProcsMs))
+            """)
+            Darwin.exit(0)
+        }
+    }
+
+    func sampleCPU(_ s: inout Snapshot) {
+        var ncpu: natural_t = 0
+        var info: processor_info_array_t?
+        var infoCnt: mach_msg_type_number_t = 0
+        guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &infoCnt) == KERN_SUCCESS,
+              let info else { return }
+        defer {
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), vm_size_t(infoCnt) * vm_size_t(MemoryLayout<integer_t>.size))
+        }
+        let cores = Int(ncpu)
+        let load = info.withMemoryRebound(to: UInt32.self, capacity: cores * Int(CPU_STATE_MAX)) { ptr in
+            (0..<cores).map { c in
+                let b = c * Int(CPU_STATE_MAX)
+                return [ptr[b + Int(CPU_STATE_USER)], ptr[b + Int(CPU_STATE_SYSTEM)], ptr[b + Int(CPU_STATE_IDLE)], ptr[b + Int(CPU_STATE_NICE)]]
+            }
+        }
+        if prevTicks.count == cores {
+            var userSum = 0.0, sysSum = 0.0, totSum = 0.0
+            var coreUsage: [Double] = []
+            for i in 0..<cores {
+                let du = load[i][0] >= prevTicks[i][0] ? Double(load[i][0] - prevTicks[i][0]) : 0
+                let ds = load[i][1] >= prevTicks[i][1] ? Double(load[i][1] - prevTicks[i][1]) : 0
+                let di = load[i][2] >= prevTicks[i][2] ? Double(load[i][2] - prevTicks[i][2]) : 0
+                let dn = load[i][3] >= prevTicks[i][3] ? Double(load[i][3] - prevTicks[i][3]) : 0
+                let tot = du + ds + di + dn
+                let u = tot > 0 ? (du + dn) / tot : 0
+                let sy = tot > 0 ? ds / tot : 0
+                userSum += u; sysSum += sy; totSum += 1
+                coreUsage.append(min(1, u + sy))
+            }
+            s.cpuUser = userSum / totSum
+            s.cpuSystem = sysSum / totSum
+            history.removeFirst()
+            let total = max(0, min(1, s.cpuUser + s.cpuSystem))
+            history.append(total)
+            s.cpuHistory = history
+            cpuSamples += 1
+            let valid = history.suffix(min(cpuSamples, history.count))
+            s.cpuMin = valid.min() ?? total
+            s.cpuMax = valid.max() ?? total
+            s.cpuAvg = valid.reduce(0, +) / Double(max(valid.count, 1))
+            s.cores = coreUsage.enumerated().map { i, v in
+                CoreSample(id: i, name: CPUCoreLayout.label(index: i, eCores: eCores, pCores: pCores, totalCores: cores), usage: v)
+            }
+        }
+        prevTicks = load
+    }
+
+    func sampleRAM(_ s: inout Snapshot) {
+        var vm = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &vm) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return }
+        let used = (UInt64(vm.active_count) + UInt64(vm.wire_count) + UInt64(vm.compressor_page_count)) * pageSize
+        s.ramUsed = used
+        s.ramTotal = memSize
+        s.ramWired = UInt64(vm.wire_count) * pageSize
+        s.ramCompressed = UInt64(vm.compressor_page_count) * pageSize
+        s.ramPressure = min(1, Double(used) / Double(memSize))
+        let usedFrac = min(1.0, Double(used) / Double(memSize))
+        ramHistory.removeFirst()
+        ramHistory.append(usedFrac)
+        s.ramHistory = ramHistory
+        var xsw = xsw_usage()
+        var xsz = MemoryLayout<xsw_usage>.size
+        var mib: [Int32] = [CTL_VM, VM_SWAPUSAGE]
+        if sysctl(&mib, 2, &xsw, &xsz, nil, 0) == 0 {
+            s.ramSwapUsed = xsw.xsu_used
+            s.ramSwapTotal = xsw.xsu_total
+        }
+    }
+
+    func sampleGPU(_ s: inout Snapshot) {
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(it) }
+        var svc = IOIteratorNext(it)
+        while svc != 0 {
+            defer { IOObjectRelease(svc); svc = IOIteratorNext(it) }
+            let stats: [String: Any]
+            if let name = gpuNameCached, let cores = gpuCoresCached, let vendor = gpuVendorCached {
+                s.gpuName = name
+                s.gpuCores = cores
+                s.gpuVendor = vendor
+                guard let raw = IORegistryEntryCreateCFProperty(svc, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { continue }
+                stats = raw
+            } else {
+                guard let dict = copyProps(svc) else { continue }
+                if let cached = gpuNameCached { s.gpuName = cached }
+                else if let model = dict["model"] as? String { s.gpuName = model; gpuNameCached = model }
+                if let cached = gpuCoresCached { s.gpuCores = cached }
+                else if let n = dict["gpu-core-count"] as? NSNumber { s.gpuCores = n.intValue; gpuCoresCached = n.intValue }
+                if let cached = gpuVendorCached { s.gpuVendor = cached }
+                else { let v = pciVendor(dict); s.gpuVendor = v; gpuVendorCached = v }
+                guard let raw = dict["PerformanceStatistics"] as? [String: Any] else { continue }
+                stats = raw
+            }
+            if let u = stats["Device Utilization %"] as? NSNumber { s.gpuUsage = u.doubleValue / 100 }
+            if let u = stats["Renderer Utilization %"] as? NSNumber { s.gpuRenderer = u.doubleValue / 100 }
+            if let u = stats["Tiler Utilization %"] as? NSNumber { s.gpuTiler = u.doubleValue / 100 }
+            if let m = stats["In use system memory"] as? NSNumber { s.gpuMemUsed = m.uint64Value }
+            if let m = stats["Alloc system memory"] as? NSNumber { s.gpuMemAlloc = m.uint64Value }
+            s.gpuMemTotal = s.gpuMemAlloc > 0 ? s.gpuMemAlloc : memSize
+            break
+        }
+    }
+
+    func sampleDisk(_ s: inout Snapshot) {
+        if diskNameCached == nil { diskNameCached = nvmeModel() ?? "Apple SSD" }
+        s.diskName = diskNameCached ?? "Disk"
+        var stat = statfs()
+        if statfs("/", &stat) == 0 {
+            let bsize = UInt64(stat.f_bsize)
+            let total = UInt64(stat.f_blocks) * bsize
+            let avail = UInt64(stat.f_bavail) * bsize
+            s.diskAvail = avail
+            s.diskTotal = total
+            s.diskUsedPct = total > 0 ? (1 - Double(avail) / Double(total)) : 0
+        }
+
+        // Sample Disk I/O (Read / Write bytes)
+        let now = Date()
+        var diskIterator: io_iterator_t = 0
+        if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &diskIterator) == KERN_SUCCESS {
+            var curRead: UInt64 = 0
+            var curWrite: UInt64 = 0
+            var svc = IOIteratorNext(diskIterator)
+            while svc != 0 {
+                var props: Unmanaged<CFMutableDictionary>?
+                if IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                   let dict = props?.takeRetainedValue() as? [String: Any],
+                   let stats = dict["Statistics"] as? [String: Any] {
+                    if let rb = stats["Bytes (Read)"] as? NSNumber { curRead += rb.uint64Value }
+                    if let wb = stats["Bytes (Write)"] as? NSNumber { curWrite += wb.uint64Value }
+                }
+                IOObjectRelease(svc)
+                svc = IOIteratorNext(diskIterator)
+            }
+            IOObjectRelease(diskIterator)
+
+            if let prev = prevDiskBytes {
+                let dt = max(0.2, now.timeIntervalSince(prevDiskAt))
+                let dr = curRead >= prev.0 ? Double(curRead - prev.0) / dt : 0
+                let dw = curWrite >= prev.1 ? Double(curWrite - prev.1) / dt : 0
+                s.diskRead = dr
+                s.diskWrite = dw
+                diskReadHist.removeFirst()
+                diskReadHist.append(dr)
+                diskWriteHist.removeFirst()
+                diskWriteHist.append(dw)
+                diskReadPeak = max(diskReadPeak * 0.99, dr)
+                diskWritePeak = max(diskWritePeak * 0.99, dw)
+            }
+            prevDiskBytes = (curRead, curWrite)
+            prevDiskAt = now
+        }
+        s.diskReadHistory = diskReadHist
+        s.diskWriteHistory = diskWriteHist
+        s.diskReadPeak = diskReadPeak
+        s.diskWritePeak = diskWritePeak
+
+        let volInterval: TimeInterval = heavy ? 10 : 30
+        if s.volumes.isEmpty || Date().timeIntervalSince(lastVolumesAt) >= volInterval {
+            lastVolumesAt = Date()
+            var vols: [VolumeSample] = []
+            if let urls = FileManager.default.mountedVolumeURLs(
+                includingResourceValuesForKeys: [.volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey],
+                options: [.skipHiddenVolumes]
+            ) {
+                for url in urls {
+                    guard let rv = try? url.resourceValues(forKeys: [
+                        .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey
+                    ]), let tot = rv.volumeTotalCapacity, tot > 1_000_000_000 else { continue }
+                    let av = UInt64(rv.volumeAvailableCapacityForImportantUsage ?? 0)
+                    let name = rv.volumeName ?? url.lastPathComponent
+                    vols.append(VolumeSample(
+                        id: url.path,
+                        name: name,
+                        avail: av,
+                        total: UInt64(tot),
+                        usedPct: 1 - Double(av) / Double(tot)
+                    ))
+                }
+            }
+            s.volumes = vols
+        }
+    }
+
+    // ponytail: [NET_RT_IFLIST2] -> native 64-bit byte counters to prevent 32-bit (4GB) rollover
+    func iface64Bytes(name: String) -> (inn: UInt64, out: UInt64)? {
+        let idx = if_nametoindex(name)
+        guard idx != 0 else { return nil }
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(idx)]
+        var size: size_t = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, u_int(mib.count), &buf, &size, nil, 0) == 0 else { return nil }
+
+        var offset = 0
+        while offset + MemoryLayout<if_msghdr>.size <= size {
+            var hdr = if_msghdr()
+            buf.withUnsafeBytes { _ = memcpy(&hdr, $0.baseAddress?.advanced(by: offset), MemoryLayout<if_msghdr>.size) }
+            guard hdr.ifm_msglen > 0 else { break }
+            if Int32(hdr.ifm_type) == RTM_IFINFO2, offset + MemoryLayout<if_msghdr2>.size <= size {
+                var hdr2 = if_msghdr2()
+                buf.withUnsafeBytes { _ = memcpy(&hdr2, $0.baseAddress?.advanced(by: offset), MemoryLayout<if_msghdr2>.size) }
+                if UInt32(hdr2.ifm_index) == idx {
+                    return (hdr2.ifm_data.ifi_ibytes, hdr2.ifm_data.ifi_obytes)
+                }
+            }
+            offset += Int(hdr.ifm_msglen)
+        }
+        return nil
+    }
+
+    func sampleNet(_ s: inout Snapshot) {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return }
+        defer { freeifaddrs(addrs) }
+
+        struct Iface {
+            var name: String
+            var mac = ""
+            var inn: UInt64 = 0
+            var out: UInt64 = 0
+            var ipv4 = false
+            var wifi = false
+            var ip4 = ""
+            var ip6 = ""
+        }
+        var byName: [String: Iface] = [:]
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = p {
+            defer { p = cur.pointee.ifa_next }
+            let flags = Int32(cur.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            let nm = String(cString: cur.pointee.ifa_name)
+            guard nm.hasPrefix("en") else { continue }
+            var iface = byName[nm] ?? Iface(name: nm)
+            guard let sa = cur.pointee.ifa_addr else { byName[nm] = iface; continue }
+            let fam = sa.pointee.sa_family
+            if fam == UInt8(AF_INET) {
+                iface.ipv4 = true
+                sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    var a = sin.pointee.sin_addr
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN))
+                    let ip = String(cString: buf)
+                    if iface.ip4.isEmpty { iface.ip4 = ip }
+                }
+            }
+            if fam == UInt8(AF_INET6) {
+                sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    var a = sin6.pointee.sin6_addr
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    inet_ntop(AF_INET6, &a, &buf, socklen_t(INET6_ADDRSTRLEN))
+                    let ip = String(cString: buf)
+                    if !ip.hasPrefix("fe80") && iface.ip6.isEmpty { iface.ip6 = ip }
+                }
+            }
+            if fam == UInt8(AF_LINK) {
+                if let mac = linkMAC(cur.pointee.ifa_addr) { iface.mac = mac }
+                if let data = cur.pointee.ifa_data {
+                    let d = data.assumingMemoryBound(to: if_data.self).pointee
+                    iface.inn = UInt64(d.ifi_ibytes)
+                    iface.out = UInt64(d.ifi_obytes)
+                    iface.wifi = d.ifi_type == 71
+                }
+            }
+            byName[nm] = iface
+        }
+
+        func placeholder(_ mac: String) -> Bool {
+            mac.isEmpty || mac == "00:00:00:00:00:00" || mac == "02:00:00:00:00:00"
+        }
+        func score(_ i: Iface) -> Int {
+            var n = 0
+            if i.ipv4 { n += 100 }
+            if i.wifi { n += 10 }
+            return n
+        }
+        let cands = Array(byName.values)
+        let pick = cands.max { a, b in
+            let sa = score(a), sb = score(b)
+            if sa != sb { return sa < sb }
+            return a.inn &+ a.out < b.inn &+ b.out
+        }
+        guard var iface = pick else { return }
+        if let b64 = iface64Bytes(name: iface.name) {
+            iface.inn = b64.inn
+            iface.out = b64.out
+        }
+        if let cached = macCache[iface.name] {
+            s.mac = cached
+        } else if let mac = ioMAC(for: iface.name), !placeholder(mac) {
+            macCache[iface.name] = mac
+            s.mac = mac
+        } else if !placeholder(iface.mac) {
+            s.mac = iface.mac
+        } else {
+            s.mac = iface.mac.isEmpty ? "—" : iface.mac
+        }
+        s.netInterface = iface.name
+        s.wifi = iface.wifi || iface.name == "en0"
+        if heavy || dumping {
+            let nowNet = Date()
+            let refreshWifiMeta = !s.wifi || iface.name != prevNetName || nowNet.timeIntervalSince(lastWifiMetaAt) >= 10
+            if s.wifi {
+                let client = CWWiFiClient.shared()
+                let wifi = client.interface(withName: iface.name) ?? client.interface()
+                s.netRSSI = wifi?.rssiValue() ?? 0
+                s.netNoise = wifi?.noiseMeasurement() ?? 0
+                s.netTxRate = wifi?.transmitRate() ?? 0.0
+
+                if refreshWifiMeta {
+                    lastWifiMetaAt = nowNet
+                    cachedSSID = currentSSID(bsd: iface.name, wifi: wifi) ?? "—"
+                    var channelNum = 0
+                    if let ch = wifi?.wlanChannel() {
+                        channelNum = ch.channelNumber
+                        var band = ""
+                        switch ch.channelBand {
+                        case .band2GHz: band = "2.4 GHz"
+                        case .band5GHz: band = "5 GHz"
+                        case .band6GHz: band = "6 GHz"
+                        default: break
+                        }
+                        var width = ""
+                        switch ch.channelWidth {
+                        case .width20MHz: width = "20 MHz"
+                        case .width40MHz: width = "40 MHz"
+                        case .width80MHz: width = "80 MHz"
+                        case .width160MHz: width = "160 MHz"
+                        default: break
+                        }
+                        if !band.isEmpty && !width.isEmpty {
+                            cachedChannel = "\(channelNum) (\(band), \(width))"
+                        } else if !band.isEmpty {
+                            cachedChannel = "\(channelNum) (\(band))"
+                        } else {
+                            cachedChannel = "\(channelNum)"
+                        }
+                    } else {
+                        cachedChannel = "—"
+                    }
+
+                    if let mode = wifi?.activePHYMode() {
+                        switch mode {
+                        case .mode11a: cachedStandard = "802.11a"
+                        case .mode11b: cachedStandard = "802.11b"
+                        case .mode11g: cachedStandard = "802.11g"
+                        case .mode11n: cachedStandard = "802.11n (Wi-Fi 4)"
+                        case .mode11ac: cachedStandard = "802.11ac (Wi-Fi 5)"
+                        case .mode11ax: cachedStandard = "802.11ax (Wi-Fi 6)"
+                        case .mode11be: cachedStandard = "802.11be (Wi-Fi 7)"
+                        default: cachedStandard = "—"
+                        }
+                    } else {
+                        cachedStandard = "—"
+                    }
+
+                    cachedBSSID = currentBSSID(wifi: wifi, ssid: cachedSSID, channel: channelNum) ?? "—"
+                }
+                s.netSSID = cachedSSID
+                s.netName = cachedSSID == "—" ? "Wi-Fi" : cachedSSID
+                s.netChannel = cachedChannel
+                s.netStandard = cachedStandard
+                s.netBSSID = cachedBSSID
+            } else {
+                lastWifiMetaAt = .distantPast
+                cachedSSID = "—"
+                cachedBSSID = "—"
+                cachedChannel = "—"
+                cachedStandard = "—"
+                s.netSSID = "—"
+                s.netName = "Ethernet"
+                s.netRSSI = 0
+                s.netNoise = 0
+                s.netTxRate = 0.0
+                s.netChannel = "—"
+                s.netStandard = "—"
+                s.netBSSID = "—"
+            }
+        }
+        let dt = Date().timeIntervalSince(prevNetAt)
+        if prevNetName == iface.name, prevNetIn > 0, dt > 0.2, dt < 10.0 {
+            // ponytail: safe delta (no &- wrapping underflow) + 25 GB/s sanity ceiling
+            let dIn = iface.inn >= prevNetIn ? Double(iface.inn - prevNetIn) / dt : 0
+            let dOut = iface.out >= prevNetOut ? Double(iface.out - prevNetOut) / dt : 0
+            s.netIn = dIn < 25_000_000_000 ? dIn : 0
+            s.netOut = dOut < 25_000_000_000 ? dOut : 0
+        } else {
+            s.netIn = 0
+            s.netOut = 0
+        }
+        prevNetName = iface.name
+        prevNetIn = iface.inn
+        prevNetOut = iface.out
+        prevNetAt = Date()
+        s.netIPv4 = iface.ip4.isEmpty ? "—" : iface.ip4
+        s.netIPv6 = iface.ip6.isEmpty ? "—" : iface.ip6
+        netInHist.removeFirst()
+        netInHist.append(s.netIn)
+        netOutHist.removeFirst()
+        netOutHist.append(s.netOut)
+        s.netInHistory = netInHist
+        s.netOutHistory = netOutHist
+        if s.netIn > netInPeak { netInPeak = s.netIn }
+        if s.netOut > netOutPeak { netOutPeak = s.netOut }
+        s.netInPeak = netInPeak
+        s.netOutPeak = netOutPeak
+        s.publicIP = publicIP
+        s.netGeo = netGeo
+        s.netTopName = netTopName
+        s.netTopIcon = netTopIcon
+        s.netTopBps = netTopBps
+        let routerInterval: TimeInterval = heavy ? 15 : 30
+        if s.netRouter == "—" || Date().timeIntervalSince(lastRouterAt) >= routerInterval {
+            lastRouterAt = Date()
+            if let store = SCDynamicStoreCreate(nil, "sino" as CFString, nil, nil),
+               let info = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
+               let r = info["Router"] as? String {
+                s.netRouter = r
+            } else {
+                s.netRouter = "—"
+            }
+        }
+        if heavy || dumping { kickPublicIP() }
+    }
+
+    func runHeavy() {
+        heavy = true
+        lastWifiMetaAt = .distantPast
+        var s = snap
+        sampleDisk(&s)
+        sampleNet(&s)
+        sampleFans(&s)
+        sampleBattery(&s)
+        if dumping {
+            syncProcs(&s)
+        }
+        snap = s
+        if !dumping {
+            kickProcs()
+        }
+        kickNetTop()
+        pollFastBattery()
+    }
+
+    var fastBattTimer: Timer?
+
+    func pollFastBattery() {
+        fastBattTimer?.invalidate()
+        fastBattTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
+            guard let self, self.heavy else {
+                t.invalidate()
+                return
+            }
+            var s = self.snap
+            self.sampleBattery(&s)
+            self.snap = s
+        }
+    }
+
+    func stopHeavy() {
+        heavy = false
+        fastBattTimer?.invalidate()
+        fastBattTimer = nil
+        netTopName = "—"
+        netTopIcon = nil
+        netTopBps = 0
+        identityCache = [:]
+        procQueue.async { [weak self] in
+            self?.prevProc = [:]
+            self?.prevEnergy = [:]
+        }
+        var s = snap
+        s.processes = []
+        s.memProcesses = []
+        s.energyProcesses = []
+        s.netTopName = "—"
+        s.netTopIcon = nil
+        s.netTopBps = 0
+        snap = s
+    }
+
+    func refreshPublicIP(completion: (() -> Void)? = nil) {
+        publicIPAt = .distantPast
+        publicIPBusy = false
+        kickPublicIP(completion: completion)
+    }
+
+    func kickPublicIP(completion: (() -> Void)? = nil) {
+        if publicIPBusy || Date().timeIntervalSince(publicIPAt) < 120 {
+            completion?()
+            return
+        }
+        // HTTPS, ipinfo.io only
+        guard let url = URL(string: "https://ipinfo.io/json") else {
+            completion?()
+            return
+        }
+        publicIPBusy = true
+        publicIPAt = Date()  // throttle failures as well as successes
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            defer {
+                DispatchQueue.main.async {
+                    self?.publicIPBusy = false
+                    completion?()
+                }
+            }
+            guard let data else { return }
+            struct IPInfoResponse: Codable {
+                var ip: String?
+                var city: String?
+                var region: String?
+                var country: String?
+                var loc: String?
+                var org: String?
+                var postal: String?
+                var timezone: String?
+            }
+
+            if let resp = try? JSONDecoder().decode(IPInfoResponse.self, from: data),
+               let ip = resp.ip, !ip.isEmpty {
+                var locParts: [String] = []
+                if let c = resp.country, !c.isEmpty { locParts.append(c) }
+                if let r = resp.region, !r.isEmpty { locParts.append(r) }
+                if let ci = resp.city, !ci.isEmpty { locParts.append(ci) }
+                if let z = resp.postal, !z.isEmpty { locParts.append("ZIP: \(z)") }
+
+                var geo = NetworkGeo()
+                geo.publicIPv4 = ip
+                geo.location = locParts.isEmpty ? "—" : locParts.joined(separator: ", ")
+                if let loc = resp.loc, !loc.isEmpty {
+                    geo.geoCoordinates = loc.replacingOccurrences(of: ",", with: " , ")
+                }
+                geo.timezone = resp.timezone ?? "—"
+                
+                // Parse ASN and ISP/Org from org string (e.g. "AS197540 netcup GmbH")
+                if let rawOrg = resp.org, !rawOrg.isEmpty {
+                    let parts = rawOrg.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+                    if let first = parts.first, first.uppercased().hasPrefix("AS") {
+                        geo.asName = String(first)
+                        let remaining = parts.count > 1 ? String(parts[1]) : "—"
+                        geo.isp = remaining
+                        geo.organization = remaining
+                    } else {
+                        geo.isp = rawOrg
+                        geo.organization = rawOrg
+                    }
+                }
+
+                DispatchQueue.main.async {
+                    self?.publicIP = ip
+                    self?.netGeo = geo
+                    self?.publicIPAt = Date()
+                    var s = self?.snap ?? Snapshot()
+                    s.publicIP = ip
+                    s.netGeo = geo
+                    self?.snap = s
+                }
+            }
+        }.resume()
+    }
+}
