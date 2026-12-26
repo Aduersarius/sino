@@ -45,10 +45,13 @@ final class Sampler: ObservableObject {
     var trackTemps = false
     let procQueue = DispatchQueue(label: "com.lov3u.sino.procs", qos: .utility)
     var procBusy = false
+    var lastSysPsAt = Date.distantPast
+    var cachedSysProcs: [(pid: pid_t, name: String, cpu: Double)] = []
 
     struct RawProc {
         let pid: pid_t
         let rawPath: String?
+        let fallbackName: String?
         let cpu: Double?
         let mem: UInt64?
         let energyW: Double?

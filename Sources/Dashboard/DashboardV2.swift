@@ -38,12 +38,12 @@ extension Dashboard {
                     v2ConnectivityCard
                     V2VpnSlot(app: app, pal: pal)
                     v2BatteryCard
+                    v2Toolbar
                 }
                 .frame(width: Self.v2Col3Width)
                 .frame(maxHeight: .infinity, alignment: .top)
             }
             .fixedSize(horizontal: false, vertical: true)
-            v2Toolbar
         }
         .frame(width: Self.v2InnerWidth)
     }
@@ -62,6 +62,21 @@ extension Dashboard {
                 track: NSColor(pal.track)
             )
             .frame(height: 7)
+            HStack(spacing: 8) {
+                HStack(spacing: 3) {
+                    Circle().fill(pal.accent).frame(width: 5, height: 5)
+                    Text("User \(pct0(snap.cpuUser))")
+                }
+                HStack(spacing: 3) {
+                    Circle().fill(pal.accent.opacity(0.45)).frame(width: 5, height: 5)
+                    Text("Sys \(pct0(snap.cpuSystem))")
+                }
+                Spacer(minLength: 2)
+                Text("Idle \(pct0(max(0, 1 - snap.cpuUser - snap.cpuSystem)))")
+                    .foregroundStyle(.secondary.opacity(0.75))
+            }
+            .font(Palette.tiny.monospacedDigit())
+            .foregroundStyle(.secondary)
             if !snap.cores.isEmpty {
                 Divider().padding(.vertical, 2)
                 v2CoreGrid
@@ -177,6 +192,27 @@ extension Dashboard {
                     .frame(maxHeight: 120)
             } else {
                 list
+            }
+            let cores = Double(max(1, app.sampler.totalCores))
+            let procSum = snap.processes.reduce(0.0) { $0 + $1.cpu } / cores
+            let other = max(0, (snap.cpuUser + snap.cpuSystem) - procSum)
+            if other >= 0.08 {
+                Divider().padding(.vertical, 1)
+                HStack(spacing: 5) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 14)
+                    Text("Kernel / Other")
+                        .font(Palette.tiny)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(pct1(prefs.cpuProcMode == "perCore" ? other * cores : other))
+                        .font(Palette.tiny.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(height: 15)
             }
         } headerTrailing: {
             let isPerCore = prefs.cpuProcMode == "perCore"
@@ -613,13 +649,16 @@ extension Dashboard {
                 v2InlineStat("Cycles", "\(snap.battCycles)")
             }
             if snap.systemLoadW > 0 || snap.adapterPowerW > 0 {
-                HStack(spacing: 8) {
-                    v2InlineStat("Load", watts(snap.systemLoadW))
-                    if snap.adapterPowerW > 0 {
-                        v2InlineStat("In", watts(snap.adapterPowerW))
-                    }
-                    Spacer(minLength: 2)
-                }
+                let splitting = snap.charging && snap.batteryPowerW > 0
+                PowerSankeyView(
+                    adapterW: snap.adapterPowerW,
+                    batteryW: snap.batteryPowerW,
+                    systemW: snap.systemLoadW,
+                    charging: snap.charging,
+                    accent: pal.accent
+                )
+                .frame(height: splitting ? 72 : 34)
+                .padding(.top, 2)
             }
             let topEnergy = Array(snap.energyProcesses.prefix(3))
             if !topEnergy.isEmpty {
@@ -661,29 +700,24 @@ extension Dashboard {
     // MARK: - Bottom Toolbar
 
     private var v2Toolbar: some View {
-        let launchers = prefs.toolbarOrder.filter { prefs.toolbar.contains($0) && ["activity", "terminal", "app1", "app2", "app3"].contains($0) }
-        let controls = prefs.toolbarOrder.filter { prefs.toolbar.contains($0) && ["interval", "theme", "awake"].contains($0) }
-        return HStack(spacing: 5) {
-            ForEach(launchers, id: \.self) { id in
-                toolbarItem(for: id)
-                    .frame(width: 30)
-            }
-            Spacer(minLength: 8)
-            ForEach(controls, id: \.self) { id in
-                toolbarItem(for: id)
-                    .frame(width: id == "interval" ? 40 : 30)
+        let ordered = prefs.toolbarOrder.filter { prefs.toolbar.contains($0) }
+        return HStack(spacing: 3) {
+            ForEach(ordered, id: \.self) { id in
+                if id == "interval" {
+                    toolbarItem(for: id)
+                        .frame(minWidth: 32)
+                } else {
+                    toolbarItem(for: id)
+                }
             }
             tool("rectangle.split.2x1", "Switch to Classic (v1) layout") {
                 prefs.setDropLayout("v1")
             }
-            .frame(width: 30)
             tool("gearshape.fill", "Settings") {
                 app.openSettings()
             }
-            .frame(width: 30)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
+        .padding(4)
         .frame(maxWidth: .infinity)
         .background(pal.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }

@@ -100,6 +100,22 @@ struct CoreParsersTests {
             }
         }
 
+        // SysProcParser: parsePS
+        let psSample = """
+            PID  %CPU COMM
+          56004  31.5 Paseo Helper (Plugin)
+            423  25,6 WindowServer
+            473  19.2 syspolicyd
+              0  29.6 kernel_task
+            999   0.0 idle_proc
+          99999 1800.0 runaway
+        """
+        let parsedPS = SysProcParser.parsePS(psSample, exclude: [56004], totalCores: 11)
+        check(parsedPS.count == 3, "parsePS keeps 3 readable system procs (excludes user PID, kernel_task, 0%)")
+        check(parsedPS.first?.pid == 423 && parsedPS.first?.name == "WindowServer" && abs((parsedPS.first?.cpu ?? 0) - 0.256) < 1e-6, "parsePS handles comma decimal and preserves WindowServer")
+        check(parsedPS.contains { $0.pid == 473 && $0.name == "syspolicyd" && abs($0.cpu - 0.192) < 1e-6 }, "parsePS parses syspolicyd")
+        check(parsedPS.contains { $0.pid == 99999 && abs($0.cpu - 11.0) < 1e-6 }, "parsePS clamps CPU to totalCores")
+
         if failures == 0 {
             print("core parsers: all checks passed")
         } else {

@@ -524,14 +524,14 @@ struct PowerSankeyView: View {
 
     var body: some View {
         // ponytail: sine ping-pong of blend center, ends pinned → Metal if still mid
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !App.shared.dropOpen)) { tl in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !App.shared.dropOpen || !Prefs.shared.animations)) { tl in
             let t = tl.date.timeIntervalSinceReferenceDate
-            let e = CGFloat(0.50 + 0.22 * sin(t * Double.pi * 2.0 / 3.2))
+            let flow = t.truncatingRemainder(dividingBy: 2.4) / 2.4
             Canvas { ctx, size in
             let W = size.width, H = size.height
             let padL: CGFloat = 54
             let padR: CGFloat = 58
-            let nodeW: CGFloat = 8
+            let nodeW: CGFloat = 6
             let srcX = padL
             let dstX = max(srcX + nodeW + 28, W - padR - nodeW)
 
@@ -547,11 +547,12 @@ struct PowerSankeyView: View {
             let totalSink = sysW + chargeW
             let total = max(sourceW, totalSink, 0.5)
 
-            let maxH = H * 0.68
+            let splitting = chargeW > 0
+            let maxH = splitting ? H * 0.68 : min(18, H * 0.52)
             let srcH = max(8, CGFloat(sourceW / total) * maxH)
             let sysH = max(7, CGFloat(sysW / total) * maxH)
-            let chgH: CGFloat = chargeW > 0 ? max(7, CGFloat(chargeW / total) * maxH) : 0
-            let gap: CGFloat = chgH > 0 ? 10 : 0
+            let chgH: CGFloat = splitting ? max(7, CGFloat(chargeW / total) * maxH) : 0
+            let gap: CGFloat = splitting ? 10 : 0
             let rightH = sysH + chgH + gap
 
             let srcTop = (H - srcH) / 2
@@ -594,26 +595,41 @@ struct PowerSankeyView: View {
             }
 
             func fillRibbon(_ path: Path, from a: Color, to b: Color) {
-                let op: CGFloat = 0.42
-                let band: CGFloat = 0.22
                 ctx.fill(path, with: .linearGradient(
-                    Gradient(stops: [
-                        .init(color: a.opacity(op), location: 0),
-                        .init(color: a.opacity(op), location: e - band),
-                        .init(color: b.opacity(op), location: e + band),
-                        .init(color: b.opacity(op), location: 1),
-                    ]),
+                    Gradient(colors: [a.opacity(0.45), b.opacity(0.45)]),
+                    startPoint: CGPoint(x: x0, y: 0),
+                    endPoint: CGPoint(x: x1, y: 0)
+                ))
+                // Full-width continuous traveling sine wave (9 stops, broad crest).
+                let tintStops: [Gradient.Stop] = (0...8).map { i in
+                    let u = Double(i) / 8.0
+                    let crest = 0.5 + 0.5 * sin((u - flow) * Double.pi * 2.0)
+                    let base = i < 4 ? a : b
+                    return .init(color: base.opacity(0.08 + 0.50 * crest), location: CGFloat(u))
+                }
+                let sheenStops: [Gradient.Stop] = (0...8).map { i in
+                    let u = Double(i) / 8.0
+                    let crest = pow(0.5 + 0.5 * sin((u - flow) * Double.pi * 2.0), 1.25)
+                    return .init(color: .white.opacity(0.03 + 0.48 * crest), location: CGFloat(u))
+                }
+                ctx.fill(path, with: .linearGradient(
+                    Gradient(stops: tintStops),
+                    startPoint: CGPoint(x: x0, y: 0),
+                    endPoint: CGPoint(x: x1, y: 0)
+                ))
+                ctx.fill(path, with: .linearGradient(
+                    Gradient(stops: sheenStops),
                     startPoint: CGPoint(x: x0, y: 0),
                     endPoint: CGPoint(x: x1, y: 0)
                 ))
             }
 
             func quietEdge(_ p: Path, from a: Color, to b: Color) {
-                let grad = Gradient(colors: [a.opacity(0.18), b.opacity(0.18)])
-                ctx.stroke(p, with: .linearGradient(grad, startPoint: CGPoint(x: x0, y: 0), endPoint: CGPoint(x: x1, y: 0)), lineWidth: 0.5)
+                let grad = Gradient(colors: [a.opacity(0.36), b.opacity(0.36)])
+                ctx.stroke(p, with: .linearGradient(grad, startPoint: CGPoint(x: x0, y: 0), endPoint: CGPoint(x: x1, y: 0)), lineWidth: 0.6)
             }
 
-            let srcCol = Self.batt
+            let srcCol = charging ? Self.ac : Self.batt
             let sysPath = ribbon(sy0: srcTop, sy1: srcTop + sysSliceH, dy0: sysTop, dy1: sysBot)
             fillRibbon(sysPath, from: srcCol, to: Self.sys)
             quietEdge(edge(sy: srcTop, dy: sysTop), from: srcCol, to: Self.sys)
@@ -621,9 +637,9 @@ struct PowerSankeyView: View {
 
             if chgH > 0 {
                 let chgPath = ribbon(sy0: srcTop + sysSliceH, sy1: srcBot, dy0: chgTop, dy1: chgBot)
-                fillRibbon(chgPath, from: srcCol, to: Self.ac)
-                quietEdge(edge(sy: srcTop + sysSliceH, dy: chgTop), from: srcCol, to: Self.ac)
-                quietEdge(edge(sy: srcBot, dy: chgBot), from: srcCol, to: Self.ac)
+                fillRibbon(chgPath, from: srcCol, to: Self.batt)
+                quietEdge(edge(sy: srcTop + sysSliceH, dy: chgTop), from: srcCol, to: Self.batt)
+                quietEdge(edge(sy: srcBot, dy: chgBot), from: srcCol, to: Self.batt)
             }
 
             func bar(_ r: CGRect, _ c: Color) {
@@ -632,7 +648,7 @@ struct PowerSankeyView: View {
             bar(CGRect(x: srcX, y: srcTop, width: nodeW, height: srcH), srcCol)
             bar(CGRect(x: dstX, y: sysTop, width: nodeW, height: sysH), Self.sys)
             if chgH > 0 {
-                bar(CGRect(x: dstX, y: chgTop, width: nodeW, height: chgH), Self.ac)
+                bar(CGRect(x: dstX, y: chgTop, width: nodeW, height: chgH), Self.batt)
             }
 
             let titleF = Font.system(size: 9, weight: .medium)

@@ -214,6 +214,7 @@ extension Sampler {
         let dt = now.timeIntervalSince(prevProcAt)
         var next: [pid_t: UInt64] = [:]
         var nextEnergy: [pid_t: UInt64] = [:]
+        var readablePIDs = Set<pid_t>()
         var out: [RawProc] = []
         for i in 0..<n {
             let pid = pids[i]
@@ -221,6 +222,7 @@ extension Sampler {
             var ti = proc_taskinfo()
             let sz = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, Int32(MemoryLayout<proc_taskinfo>.stride))
             guard sz == Int32(MemoryLayout<proc_taskinfo>.stride) else { continue }
+            readablePIDs.insert(pid)
             let total = ti.pti_total_user + ti.pti_total_system
             next[pid] = total
             let rss = ti.pti_resident_size
@@ -249,12 +251,49 @@ extension Sampler {
                 }
             }
             guard cpu != nil || mem != nil || energyW != nil else { continue }
-            out.append(RawProc(pid: pid, rawPath: procPath(pid), cpu: cpu, mem: mem, energyW: energyW))
+            out.append(RawProc(pid: pid, rawPath: procPath(pid), fallbackName: nil, cpu: cpu, mem: mem, energyW: energyW))
+        }
+        // Unprivileged proc_pidinfo fails with EPERM on root/_windowserver daemons; supplement
+        // unreadable PIDs via setuid /bin/ps on this background queue (throttled to 2 s).
+        if !dumping && now.timeIntervalSince(lastSysPsAt) >= 2.0 {
+            lastSysPsAt = now
+            cachedSysProcs = readSystemProcsFromPS(exclude: readablePIDs)
+        }
+        for sp in cachedSysProcs where !readablePIDs.contains(sp.pid) {
+            out.append(RawProc(pid: sp.pid, rawPath: nil, fallbackName: sp.name, cpu: sp.cpu, mem: nil, energyW: nil))
         }
         prevProc = next
         prevEnergy = nextEnergy
         prevProcAt = now
         return out
+    }
+
+    private func readSystemProcsFromPS(exclude: Set<pid_t>) -> [(pid: pid_t, name: String, cpu: Double)] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-Aceo", "pid,pcpu,comm", "-r"]
+        p.environment = ["LC_ALL": "C", "LANG": "C"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return [] }
+        let killWork = DispatchWorkItem {
+            guard p.isRunning else { return }
+            p.terminate()
+            let pid = p.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
+                if p.isRunning, pid > 0 { kill(pid, SIGKILL) }
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5, execute: killWork)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        killWork.cancel()
+        try? pipe.fileHandleForReading.close()
+        guard p.terminationStatus == 0, let raw = String(data: data, encoding: .utf8), !raw.isEmpty else {
+            return []
+        }
+        return SysProcParser.parsePS(raw, exclude: exclude, totalCores: totalCores)
     }
 
     func applyRawProcs(_ raw: [RawProc], to s: inout Snapshot) {
@@ -263,7 +302,9 @@ extension Sampler {
         var byEnergy: [(pid_t, String, NSImage?, Double)] = []
         for r in raw {
             let identity: (String, NSImage?)
-            if let rawPath = r.rawPath, let cached = identityCache[rawPath] {
+            if let fallback = r.fallbackName {
+                identity = (fallback, nil)
+            } else if let rawPath = r.rawPath, let cached = identityCache[rawPath] {
                 identity = cached
             } else {
                 let resolved = procIdentity(r.pid, rawPath: r.rawPath)

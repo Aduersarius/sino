@@ -254,8 +254,8 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         drop = makeGlass(host, size: NSSize(width: 268, height: 400))
         detailHost = NSHostingController(rootView: AnyView(Color.clear))
         detail = makeGlass(detailHost, size: NSSize(width: 268, height: 400))
-        drop.orderOut(nil)
-        detail.orderOut(nil)
+        primeHUD(drop)
+        primeHUD(detail)
 
         sampler.$snap
             .receive(on: DispatchQueue.main)

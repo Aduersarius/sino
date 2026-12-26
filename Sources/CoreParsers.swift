@@ -137,3 +137,23 @@ enum CatAnim {
         return cycleLength
     }
 }
+
+enum SysProcParser {
+    static func parsePS(_ output: String, exclude: Set<Int32>, totalCores: Int) -> [(pid: Int32, name: String, cpu: Double)] {
+        let cap = Double(max(1, totalCores))
+        var out: [(pid: Int32, name: String, cpu: Double)] = []
+        for line in output.split(separator: "\n").dropFirst() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+            guard parts.count == 3,
+                  let pid = Int32(parts[0]), pid > 0, !exclude.contains(pid),
+                  let pcpu = Double(parts[1].replacingOccurrences(of: ",", with: ".")),
+                  pcpu >= 0.1 else { continue }
+            let name = String(parts[2]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, name != "kernel_task" else { continue }
+            out.append((pid: pid, name: name, cpu: min(cap, pcpu / 100.0)))
+        }
+        return out
+    }
+}
