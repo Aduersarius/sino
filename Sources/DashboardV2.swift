@@ -20,16 +20,18 @@ extension Dashboard {
                     v2StorageCard
                 }
                 .frame(width: Self.v2Col1Width)
+                .frame(maxHeight: .infinity, alignment: .top)
 
                 VStack(spacing: 6) {
                     v2RamCard
                     v2TopRamCard
-                    v2SensorsCard
+                    v2SensorsCard(fillHeight: snap.fans.isEmpty)
                     if !snap.fans.isEmpty {
                         v2FansCard
                     }
                 }
                 .frame(width: Self.v2Col2Width)
+                .frame(maxHeight: .infinity, alignment: .top)
 
                 VStack(spacing: 6) {
                     v2NetCard
@@ -38,7 +40,9 @@ extension Dashboard {
                     v2BatteryCard
                 }
                 .frame(width: Self.v2Col3Width)
+                .frame(maxHeight: .infinity, alignment: .top)
             }
+            .fixedSize(horizontal: false, vertical: true)
             v2Toolbar
         }
         .frame(width: Self.v2InnerWidth)
@@ -87,16 +91,15 @@ extension Dashboard {
         let eCores = snap.cores.filter { $0.name.contains("Efficiency") }
         let maxCount = max(pCores.count, eCores.count)
         if !pCores.isEmpty || !eCores.isEmpty {
-            let colCount = max(4, min(maxCount, 8))
-            let ringSize: CGFloat = colCount > 6 ? 22 : 26
-            let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: colCount)
+            let ringSize: CGFloat = maxCount > 6 ? 22 : 26
             VStack(alignment: .leading, spacing: 5) {
                 if !pCores.isEmpty {
+                    let pCols = Array(repeating: GridItem(.flexible(), spacing: 3), count: max(1, min(pCores.count, 8)))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("PERF")
                             .font(.system(size: 8, weight: .semibold))
                             .foregroundStyle(.secondary.opacity(0.8))
-                        LazyVGrid(columns: cols, spacing: 4) {
+                        LazyVGrid(columns: pCols, spacing: 4) {
                             ForEach(pCores) { c in
                                 V2CoreCell(core: c, size: ringSize, accent: pal.accent, track: pal.track)
                             }
@@ -104,11 +107,12 @@ extension Dashboard {
                     }
                 }
                 if !eCores.isEmpty {
+                    let eCols = Array(repeating: GridItem(.flexible(), spacing: 3), count: max(1, min(eCores.count, 8)))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("EFF")
                             .font(.system(size: 8, weight: .semibold))
                             .foregroundStyle(.secondary.opacity(0.8))
-                        LazyVGrid(columns: cols, spacing: 4) {
+                        LazyVGrid(columns: eCols, spacing: 4) {
                             ForEach(eCores) { c in
                                 V2CoreCell(core: c, size: ringSize, accent: Color(red: 0.20, green: 0.78, blue: 0.45), track: pal.track)
                             }
@@ -167,7 +171,6 @@ extension Dashboard {
                     }
                 }
             }
-            .animation(pal.snappyAnim, value: procs.map(\.id))
 
             if totalCount > 6 {
                 ScrollView { list }
@@ -227,7 +230,7 @@ extension Dashboard {
     }
 
     private var v2StorageCard: some View {
-        Card("STORAGE", "internaldrive", pal) {
+        Card("STORAGE", "internaldrive", pal, fillHeight: true) {
             HStack(spacing: 6) {
                 Text(snap.diskName).font(Palette.body).lineLimit(1)
                 Spacer(minLength: 4)
@@ -246,7 +249,7 @@ extension Dashboard {
                     .foregroundStyle(.secondary)
             }
             NetChart(up: snap.diskWriteHistory, down: snap.diskReadHistory)
-                .frame(height: 44)
+                .frame(minHeight: 44, idealHeight: 44, maxHeight: .infinity)
             let extras = Array(snap.volumes.filter { $0.name != snap.diskName }.prefix(2))
             if !extras.isEmpty {
                 Divider().padding(.vertical, 1)
@@ -385,7 +388,6 @@ extension Dashboard {
                         .padding(.vertical, 4)
                 }
             }
-            .animation(pal.snappyAnim, value: procs.map(\.id))
 
             if count > 10 {
                 ScrollView { rows }
@@ -404,11 +406,11 @@ extension Dashboard {
         return .secondary
     }
 
-    private var v2SensorsCard: some View {
+    private func v2SensorsCard(fillHeight: Bool) -> some View {
         let sorted = snap.temps.sorted { $0.c > $1.c }
         let shown = Array(sorted.prefix(8))
         let allTooltip = sorted.map { String(format: "%@: %.1f °C", $0.name, $0.c) }.joined(separator: "\n")
-        return Card("TEMPERATURES", "thermometer", pal) {
+        return Card("TEMPERATURES", "thermometer", pal, fillHeight: fillHeight) {
             if shown.isEmpty {
                 Text("No thermal sensors reported")
                     .font(Palette.tiny)
@@ -448,7 +450,7 @@ extension Dashboard {
     }
 
     private var v2FansCard: some View {
-        Card("FANS", "fan", pal) {
+        Card("FANS", "fan", pal, fillHeight: true) {
             if let err = app.fanCtlError {
                 Text(err)
                     .font(Palette.tiny)
@@ -468,10 +470,10 @@ extension Dashboard {
                     dark: app.currentScheme == .dark,
                     onChange: { i, t, r in prefs.setCurvePoint(i, temp: t, rpm: r) }
                 )
-                .frame(height: 88)
+                .frame(minHeight: 88, idealHeight: 88, maxHeight: .infinity)
             } else {
                 Sparkline(values: snap.fanHistory, color: pal.accent)
-                    .frame(height: 22)
+                    .frame(minHeight: 22, idealHeight: 22, maxHeight: .infinity)
                     .padding(.bottom, 1)
                 ForEach(snap.fans) { f in
                     VStack(alignment: .leading, spacing: 3) {
@@ -507,7 +509,7 @@ extension Dashboard {
     // MARK: - Column 3: Network, VPN & Power
 
     private var v2NetCard: some View {
-        Card("NETWORK", "network", pal) {
+        Card("NETWORK", "network", pal, fillHeight: true) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(rate(snap.netOut))
@@ -522,7 +524,7 @@ extension Dashboard {
                 }
             }
             NetChart(up: snap.netOutHistory, down: snap.netInHistory)
-                .frame(height: 44)
+                .frame(minHeight: 44, idealHeight: 44, maxHeight: .infinity)
             if snap.netTopName != "—" {
                 Divider().padding(.vertical, 1)
                 HStack(spacing: 5) {

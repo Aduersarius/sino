@@ -28,7 +28,16 @@ final class VpnManager: ObservableObject {
 
     @Published var subscriptionURL: String = ""
     @Published var nodes: [VpnNode] = []
-    @Published var connected = false
+    @Published var connected = false {
+        didSet {
+            guard connected != oldValue else { return }
+            if connected {
+                startProbeTimer()
+            } else {
+                stopProbeTimer()
+            }
+        }
+    }
     @Published var busy = false
     @Published var refreshingSub = false
     @Published var binaryReady = false
@@ -52,6 +61,9 @@ final class VpnManager: ObservableObject {
     private var logHandle: FileHandle?
     private var tunPID: pid_t?
     private var stopping = false
+    // Main-thread probe scheduling state.
+    private var probeTimer: Timer?
+    private var probeInFlight = false
 
     private struct PersistedState: Codable {
         var subscriptionURL: String
@@ -524,8 +536,8 @@ final class VpnManager: ObservableObject {
             self.connected = true
             self.busy = false
             self.lastError = nil
+            self.probeConnection()
         }
-        probeConnection()
     }
 
     private func startTun() {
@@ -561,8 +573,8 @@ final class VpnManager: ObservableObject {
             self.connected = true
             self.busy = false
             self.lastError = nil
+            self.probeConnection()
         }
-        probeConnection()
     }
 
     func stop(completion: (() -> Void)? = nil) {
@@ -715,7 +727,25 @@ final class VpnManager: ObservableObject {
 
     // MARK: - Probe
 
-    func probeConnection() {
+    private func startProbeTimer() {
+        stopProbeTimer()
+        let t = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
+            self?.probeConnection(reportErrors: false)
+        }
+        RunLoop.main.add(t, forMode: .common)
+        probeTimer = t
+    }
+
+    private func stopProbeTimer() {
+        probeTimer?.invalidate()
+        probeTimer = nil
+        probeInFlight = false
+    }
+
+    func probeConnection(reportErrors: Bool = true) {
+        guard !probeInFlight else { return }
+        guard let url = URL(string: "https://api.ipify.org") else { return }
+        probeInFlight = true
         let port = httpPort
         let start = Date()
         let cfg = URLSessionConfiguration.ephemeral
@@ -730,22 +760,27 @@ final class VpnManager: ObservableObject {
             kCFNetworkProxiesHTTPSPort as String: port
         ]
         let session = URLSession(configuration: cfg)
-        guard let url = URL(string: "https://api.ipify.org") else { return }
         session.dataTask(with: url) { [weak self] data, _, err in
             defer { session.invalidateAndCancel() }
             guard let self else { return }
             let ms = Int((Date().timeIntervalSince(start) * 1000).rounded())
             let ip = data.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             DispatchQueue.main.async {
+                self.probeInFlight = false
                 guard self.connected else { return }
                 if err == nil, VpnConfigBuilder.isIPAddress(ip) {
                     self.exitIP = ip
                     self.latencyMs = ms
+                    if self.lastError?.hasPrefix("Probe failed:") == true {
+                        self.lastError = nil
+                    }
                 } else {
-                    self.exitIP = "—"
                     self.latencyMs = nil
-                    if let err {
-                        self.lastError = "Probe failed: \(err.localizedDescription)"
+                    if reportErrors {
+                        self.exitIP = "—"
+                        if let err {
+                            self.lastError = "Probe failed: \(err.localizedDescription)"
+                        }
                     }
                 }
             }

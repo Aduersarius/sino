@@ -3941,6 +3941,7 @@ struct Card<Content: View, HeaderTrailing: View>: View {
     var panel: App.Panel?
     var active: Bool
     var fillHeader = false
+    var fillHeight = false
     let headerTrailing: HeaderTrailing?
     let content: Content
 
@@ -3951,6 +3952,7 @@ struct Card<Content: View, HeaderTrailing: View>: View {
         panel: App.Panel? = nil,
         active: Bool = false,
         fillHeader: Bool = false,
+        fillHeight: Bool = false,
         @ViewBuilder content: () -> Content,
         @ViewBuilder headerTrailing: () -> HeaderTrailing
     ) {
@@ -3960,6 +3962,7 @@ struct Card<Content: View, HeaderTrailing: View>: View {
         self.panel = panel
         self.active = active
         self.fillHeader = fillHeader
+        self.fillHeight = fillHeight
         self.content = content()
         self.headerTrailing = headerTrailing()
     }
@@ -3970,6 +3973,7 @@ struct Card<Content: View, HeaderTrailing: View>: View {
         _ pal: Palette,
         panel: App.Panel? = nil,
         active: Bool = false,
+        fillHeight: Bool = false,
         @ViewBuilder content: () -> Content
     ) where HeaderTrailing == EmptyView {
         self.title = title
@@ -3977,6 +3981,7 @@ struct Card<Content: View, HeaderTrailing: View>: View {
         self.pal = pal
         self.panel = panel
         self.active = active
+        self.fillHeight = fillHeight
         self.content = content()
         self.headerTrailing = nil
     }
@@ -4004,7 +4009,7 @@ struct Card<Content: View, HeaderTrailing: View>: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: fillHeight ? .topLeading : .leading)
         .background(active ? pal.cardHover : pal.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay {
             if let panel {
@@ -4173,31 +4178,30 @@ struct Bar: View {
         self.frac = frac; self.fill = fill; self.track = track; self.charging = charging
     }
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !charging)) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
-            let p = charging ? CGFloat(t.truncatingRemainder(dividingBy: 2.2) / 2.2) : 0
-            let stops: [Gradient.Stop] = (0...128).map { i in
-                let u = CGFloat(i) / 128
-                let s = 0.5 + 0.5 * sin((u * 0.6 - p) * 2 * CGFloat.pi)
-                return .init(color: Color.white.opacity(0.08 + 0.22 * s), location: u)
-            }
-            GeometryReader { g in
-                let filled = max(0, g.size.width * CGFloat(min(1, max(0, frac))))
-                ZStack(alignment: .leading) {
-                    Capsule().fill(track)
-                    Capsule().fill(fill).frame(width: filled)
-                        .animation(Prefs.shared.animations ? .spring(response: 0.18, dampingFraction: 0.85) : nil, value: filled)
-                    if charging && filled > 0 {
+        let shimmer = charging && frac < 0.99 && Prefs.shared.animations
+        GeometryReader { g in
+            let filled = max(0, g.size.width * CGFloat(min(1, max(0, frac))))
+            ZStack(alignment: .leading) {
+                Capsule().fill(track)
+                Capsule().fill(fill).frame(width: filled)
+                    .animation(Prefs.shared.animations ? .spring(response: 0.18, dampingFraction: 0.85) : nil, value: filled)
+                if shimmer && filled > 0 {
+                    TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: false)) { tl in
+                        let p = CGFloat(tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.2) / 2.2)
+                        let stops: [Gradient.Stop] = (0...4).map { i in
+                            let u = CGFloat(i) / 4
+                            let s = 0.5 + 0.5 * sin((u * 0.6 - p) * 2 * CGFloat.pi)
+                            return .init(color: Color.white.opacity(0.08 + 0.22 * s), location: u)
+                        }
                         Capsule()
                             .fill(LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing))
                             .frame(width: filled)
                             .blendMode(.plusLighter)
-                            .animation(Prefs.shared.animations ? .spring(response: 0.18, dampingFraction: 0.85) : nil, value: filled)
                     }
                 }
             }
-            .frame(height: 4)
         }
+        .frame(height: 4)
     }
 }
 

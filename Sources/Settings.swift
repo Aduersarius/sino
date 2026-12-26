@@ -653,16 +653,23 @@ final class Prefs: ObservableObject {
         return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
     }
 
+    private var customAppIconCache: [String: NSImage] = [:]
+
     func customAppIcon(slot: Int = 1) -> NSImage? {
         let path = customAppPath(slot: slot)
         guard !path.isEmpty else { return nil }
+        if let cached = customAppIconCache[path] { return cached }
         let raw = NSWorkspace.shared.icon(forFile: path)
+        let img: NSImage
         if let best = raw.representations.max(by: { $0.pixelsWide < $1.pixelsWide }), best.pixelsWide >= 64 {
-            let img = NSImage(size: NSSize(width: 32, height: 32))
-            img.addRepresentation(best)
-            return img
+            let scaled = NSImage(size: NSSize(width: 32, height: 32))
+            scaled.addRepresentation(best)
+            img = scaled
+        } else {
+            img = raw
         }
-        return raw
+        customAppIconCache[path] = img
+        return img
     }
 
     var customAppName: String { customAppName(slot: 1) }
@@ -690,6 +697,8 @@ final class Prefs: ObservableObject {
         }
 
         guard res == .OK, let url = p.url else { return }
+        customAppIconCache.removeValue(forKey: customAppPath(slot: slot))
+        customAppIconCache.removeValue(forKey: url.path)
         if slot == 3 {
             customApp3 = url.path
         } else if slot == 2 {
@@ -701,6 +710,7 @@ final class Prefs: ObservableObject {
     }
 
     func clearCustomApp(slot: Int = 1) {
+        customAppIconCache.removeValue(forKey: customAppPath(slot: slot))
         if slot == 3 {
             customApp3 = ""
         } else if slot == 2 {

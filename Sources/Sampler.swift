@@ -201,6 +201,11 @@ final class Sampler: ObservableObject {
     private var lastVolumesAt = Date.distantPast
     private var lastBattStaticAt = Date.distantPast
     private var lastRouterAt = Date.distantPast
+    private var lastWifiMetaAt = Date.distantPast
+    private var cachedSSID = "—"
+    private var cachedBSSID = "—"
+    private var cachedChannel = "—"
+    private var cachedStandard = "—"
     private var gpuNameCached: String?
     private var gpuVendorCached: String?
     private var gpuCoresCached: Int?
@@ -610,8 +615,8 @@ final class Sampler: ObservableObject {
         s.netInterface = iface.name
         s.wifi = iface.wifi || iface.name == "en0"
         if heavy || dumping {
-            s.netSSID = s.wifi ? (currentSSID(bsd: iface.name) ?? "—") : "—"
-            s.netName = s.wifi ? (s.netSSID == "—" ? "Wi-Fi" : s.netSSID) : "Ethernet"
+            let nowNet = Date()
+            let refreshWifiMeta = !s.wifi || iface.name != prevNetName || nowNet.timeIntervalSince(lastWifiMetaAt) >= 10
             if s.wifi {
                 let client = CWWiFiClient.shared()
                 let wifi = client.interface(withName: iface.name) ?? client.interface()
@@ -619,52 +624,68 @@ final class Sampler: ObservableObject {
                 s.netNoise = wifi?.noiseMeasurement() ?? 0
                 s.netTxRate = wifi?.transmitRate() ?? 0.0
 
-                var channelNum = 0
-                if let ch = wifi?.wlanChannel() {
-                    channelNum = ch.channelNumber
-                    var band = ""
-                    switch ch.channelBand {
-                    case .band2GHz: band = "2.4 GHz"
-                    case .band5GHz: band = "5 GHz"
-                    case .band6GHz: band = "6 GHz"
-                    default: break
-                    }
-                    var width = ""
-                    switch ch.channelWidth {
-                    case .width20MHz: width = "20 MHz"
-                    case .width40MHz: width = "40 MHz"
-                    case .width80MHz: width = "80 MHz"
-                    case .width160MHz: width = "160 MHz"
-                    default: break
-                    }
-                    if !band.isEmpty && !width.isEmpty {
-                        s.netChannel = "\(channelNum) (\(band), \(width))"
-                    } else if !band.isEmpty {
-                        s.netChannel = "\(channelNum) (\(band))"
+                if refreshWifiMeta {
+                    lastWifiMetaAt = nowNet
+                    cachedSSID = currentSSID(bsd: iface.name, wifi: wifi) ?? "—"
+                    var channelNum = 0
+                    if let ch = wifi?.wlanChannel() {
+                        channelNum = ch.channelNumber
+                        var band = ""
+                        switch ch.channelBand {
+                        case .band2GHz: band = "2.4 GHz"
+                        case .band5GHz: band = "5 GHz"
+                        case .band6GHz: band = "6 GHz"
+                        default: break
+                        }
+                        var width = ""
+                        switch ch.channelWidth {
+                        case .width20MHz: width = "20 MHz"
+                        case .width40MHz: width = "40 MHz"
+                        case .width80MHz: width = "80 MHz"
+                        case .width160MHz: width = "160 MHz"
+                        default: break
+                        }
+                        if !band.isEmpty && !width.isEmpty {
+                            cachedChannel = "\(channelNum) (\(band), \(width))"
+                        } else if !band.isEmpty {
+                            cachedChannel = "\(channelNum) (\(band))"
+                        } else {
+                            cachedChannel = "\(channelNum)"
+                        }
                     } else {
-                        s.netChannel = "\(channelNum)"
+                        cachedChannel = "—"
                     }
-                } else {
-                    s.netChannel = "—"
-                }
 
-                if let mode = wifi?.activePHYMode() {
-                    switch mode {
-                    case .mode11a: s.netStandard = "802.11a"
-                    case .mode11b: s.netStandard = "802.11b"
-                    case .mode11g: s.netStandard = "802.11g"
-                    case .mode11n: s.netStandard = "802.11n (Wi-Fi 4)"
-                    case .mode11ac: s.netStandard = "802.11ac (Wi-Fi 5)"
-                    case .mode11ax: s.netStandard = "802.11ax (Wi-Fi 6)"
-                    case .mode11be: s.netStandard = "802.11be (Wi-Fi 7)"
-                    default: s.netStandard = "—"
+                    if let mode = wifi?.activePHYMode() {
+                        switch mode {
+                        case .mode11a: cachedStandard = "802.11a"
+                        case .mode11b: cachedStandard = "802.11b"
+                        case .mode11g: cachedStandard = "802.11g"
+                        case .mode11n: cachedStandard = "802.11n (Wi-Fi 4)"
+                        case .mode11ac: cachedStandard = "802.11ac (Wi-Fi 5)"
+                        case .mode11ax: cachedStandard = "802.11ax (Wi-Fi 6)"
+                        case .mode11be: cachedStandard = "802.11be (Wi-Fi 7)"
+                        default: cachedStandard = "—"
+                        }
+                    } else {
+                        cachedStandard = "—"
                     }
-                } else {
-                    s.netStandard = "—"
-                }
 
-                s.netBSSID = currentBSSID(wifi: wifi, ssid: s.netSSID, channel: channelNum) ?? "—"
+                    cachedBSSID = currentBSSID(wifi: wifi, ssid: cachedSSID, channel: channelNum) ?? "—"
+                }
+                s.netSSID = cachedSSID
+                s.netName = cachedSSID == "—" ? "Wi-Fi" : cachedSSID
+                s.netChannel = cachedChannel
+                s.netStandard = cachedStandard
+                s.netBSSID = cachedBSSID
             } else {
+                lastWifiMetaAt = .distantPast
+                cachedSSID = "—"
+                cachedBSSID = "—"
+                cachedChannel = "—"
+                cachedStandard = "—"
+                s.netSSID = "—"
+                s.netName = "Ethernet"
                 s.netRSSI = 0
                 s.netNoise = 0
                 s.netTxRate = 0.0
@@ -705,7 +726,8 @@ final class Sampler: ObservableObject {
         s.netTopName = netTopName
         s.netTopIcon = netTopIcon
         s.netTopBps = netTopBps
-        if heavy || s.netRouter == "—" || Date().timeIntervalSince(lastRouterAt) >= 30 {
+        let routerInterval: TimeInterval = heavy ? 15 : 30
+        if s.netRouter == "—" || Date().timeIntervalSince(lastRouterAt) >= routerInterval {
             lastRouterAt = Date()
             if let store = SCDynamicStoreCreate(nil, "sino" as CFString, nil, nil),
                let info = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
@@ -720,6 +742,7 @@ final class Sampler: ObservableObject {
 
     func runHeavy() {
         heavy = true
+        lastWifiMetaAt = .distantPast
         var s = snap
         sampleDisk(&s)
         sampleNet(&s)
@@ -1339,11 +1362,10 @@ private func linkMAC(_ sa: UnsafePointer<sockaddr>) -> String? {
     }
 }
 
-private func currentSSID(bsd: String) -> String? {
-    let client = CWWiFiClient.shared()
-    let wifi = client.interface(withName: bsd) ?? client.interface()
-    if let s = wifi?.ssid(), !s.isEmpty { return s }
-    let name = wifi?.interfaceName ?? bsd
+private func currentSSID(bsd: String, wifi: CWInterface?) -> String? {
+    let iface = wifi ?? CWWiFiClient.shared().interface(withName: bsd) ?? CWWiFiClient.shared().interface()
+    if let s = iface?.ssid(), !s.isEmpty { return s }
+    let name = iface?.interfaceName ?? bsd
     if let store = SCDynamicStoreCreate(nil, "sino-ssid" as CFString, nil, nil),
        let d = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(name)/AirPort" as CFString) as? [String: Any] {
         if let s = d["SSID_STR"] as? String, !s.isEmpty { return s }
