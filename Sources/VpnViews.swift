@@ -1,5 +1,13 @@
 import SwiftUI
 
+private func compactVpnNodeName(_ raw: String) -> String {
+    if let idx = raw.range(of: " (")?.lowerBound {
+        let head = String(raw[..<idx]).trimmingCharacters(in: .whitespaces)
+        if !head.isEmpty { return head }
+    }
+    return raw
+}
+
 struct VpnNetStatusStrip: View {
     @ObservedObject var vpn: VpnManager
     let pal: Palette
@@ -20,7 +28,7 @@ struct VpnNetStatusStrip: View {
                     .font(Palette.tiny.weight(.semibold))
                     .foregroundStyle(.secondary)
                 if vpn.connected, let node = vpn.selectedNode {
-                    Text(node.name)
+                    Text(compactVpnNodeName(node.name))
                         .font(Palette.tiny)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -48,6 +56,8 @@ struct VpnNetStatusStrip: View {
 struct VpnDetailCard: View {
     @ObservedObject var vpn: VpnManager
     let pal: Palette
+    var maxInlineNodes: Int = 6
+    var maxNodeHeight: CGFloat = 170
 
     private var activeColor: Color {
         Color(red: 0.16, green: 0.68, blue: 0.45)
@@ -65,10 +75,11 @@ struct VpnDetailCard: View {
         let on = vpn.mode == target
         return Text(title)
             .font(.system(size: 9, weight: .semibold, design: .rounded))
-            .foregroundStyle(on ? pal.accent : .secondary)
+            .foregroundStyle(on ? .primary : .secondary)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(on ? pal.accent.opacity(0.18) : pal.track.opacity(0.8), in: Capsule())
+            .background(on ? pal.accent.opacity(0.32) : pal.track.opacity(0.8), in: Capsule())
+            .overlay(Capsule().stroke(on ? pal.accent.opacity(0.55) : Color.clear, lineWidth: 0.75))
             .overlay {
                 HoverPad(tip: modeTip(target), captureHits: true, onClick: {
                     vpn.setMode(target)
@@ -77,11 +88,7 @@ struct VpnDetailCard: View {
     }
 
     private func compactName(_ raw: String) -> String {
-        if let idx = raw.range(of: " (")?.lowerBound {
-            let head = String(raw[..<idx]).trimmingCharacters(in: .whitespaces)
-            if !head.isEmpty { return head }
-        }
-        return raw
+        compactVpnNodeName(raw)
     }
 
     private func compactTag(_ node: VpnNode) -> String {
@@ -169,7 +176,7 @@ struct VpnDetailCard: View {
                     Text("No nodes. Open Settings → VPN.")
                         .font(Palette.tiny)
                         .foregroundStyle(.secondary)
-                } else if vpn.nodes.count > 6 {
+                } else if vpn.nodes.count > maxInlineNodes {
                     ScrollView {
                         VStack(spacing: 2) {
                             ForEach(vpn.nodes) { node in
@@ -177,7 +184,7 @@ struct VpnDetailCard: View {
                             }
                         }
                     }
-                    .frame(maxHeight: 170)
+                    .frame(maxHeight: maxNodeHeight)
                 } else {
                     VStack(spacing: 2) {
                         ForEach(vpn.nodes) { node in

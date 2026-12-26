@@ -164,6 +164,7 @@ final class Prefs: ObservableObject {
     @Published var barOrder: [String]
     @Published var drop: Set<String>
     @Published var dropOrder: [String]
+    @Published var dropLayout: String
     @Published var sideOrder: [String: [String]]
     @Published var sideHidden: Set<String>
     @Published var expandedAccordionPanel: String? = "cpu"
@@ -230,6 +231,8 @@ final class Prefs: ObservableObject {
         dOrder = dOrder.filter { dropIds.contains($0) }
         for id in dropIds where !dOrder.contains(id) { dOrder.append(id) }
         dropOrder = dOrder
+        let rawDropLayout = d.string(forKey: "sino.dropLayout") ?? "v1"
+        dropLayout = (rawDropLayout == "v2") ? "v2" : "v1"
         var dSet = Set(d.stringArray(forKey: "sino.drop") ?? d.stringArray(forKey: "pulse.drop") ?? dropIds)
         if d.object(forKey: "sino.dropOrder") == nil {
             dSet.insert("toolbar")
@@ -332,6 +335,7 @@ final class Prefs: ObservableObject {
         d.set(barOrder, forKey: "sino.barOrder")
         d.set(Array(drop), forKey: "sino.drop")
         d.set(dropOrder, forKey: "sino.dropOrder")
+        d.set(dropLayout, forKey: "sino.dropLayout")
         d.set(sideOrder, forKey: "sino.sideOrder")
         d.set(Array(sideHidden), forKey: "sino.sideHidden")
         d.set(Array(toolbar), forKey: "sino.toolbar")
@@ -405,6 +409,22 @@ final class Prefs: ObservableObject {
     func moveBarIndex(from i: Int, to j: Int) {
         guard i != j, barOrder.indices.contains(i), barOrder.indices.contains(j) else { return }
         barOrder.move(fromOffsets: IndexSet(integer: i), toOffset: j > i ? j + 1 : j)
+    }
+
+    func setDropLayout(_ mode: String) {
+        let normalized = (mode == "v2") ? "v2" : "v1"
+        guard dropLayout != normalized else { return }
+        dropLayout = normalized
+        save()
+        App.shared.blurProcSearch()
+        App.shared.hideDetail()
+        if App.shared.dropOpen {
+            App.shared.sizePopover()
+            DispatchQueue.main.async {
+                guard App.shared.dropOpen else { return }
+                App.shared.sizePopover()
+            }
+        }
     }
 
     func dropBind(_ id: String) -> Binding<Bool> {
@@ -1536,18 +1556,47 @@ struct SettingsRoot: View {
 
     var dropdownPage: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Main Dropdown").font(Chrome.section)
-            SettingsGroup {
-                DropOrderTable(prefs: prefs)
-                    .frame(height: CGFloat(max(prefs.dropOrder.count, 1)) * 36)
+            section("Layout") {
+                row("Dropdown Style") {
+                    Picker("", selection: Binding(
+                        get: { prefs.dropLayout },
+                        set: { prefs.setDropLayout($0) }
+                    )) {
+                        Text("Classic (v1)").tag("v1")
+                        Text("Wide Pane (v2)").tag("v2")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 220)
+                }
+                Text(prefs.dropLayout == "v2"
+                     ? "Shows CPU, RAM, processes, GPU, storage, network, VPN, temperatures, fans, and battery on one wide pane with no second hover layer."
+                     : "Shows a compact vertical column with secondary hover panels for each section.")
+                    .font(Chrome.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
             }
-            Text("Drag to reorder cards in the main column. Toggle switches control card visibility.")
-                .font(Chrome.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 4)
 
-            Text("Secondary Dropdown (Hover Panels)").font(Chrome.section).padding(.top, 4)
-            SideSectionsConfigView(prefs: prefs)
+            if prefs.dropLayout == "v1" {
+                Text("Main Dropdown").font(Chrome.section)
+                SettingsGroup {
+                    DropOrderTable(prefs: prefs)
+                        .frame(height: CGFloat(max(prefs.dropOrder.count, 1)) * 36)
+                }
+                Text("Drag to reorder cards in the main column. Toggle switches control card visibility.")
+                    .font(Chrome.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+
+                Text("Secondary Dropdown (Hover Panels)").font(Chrome.section).padding(.top, 4)
+                SideSectionsConfigView(prefs: prefs)
+            } else {
+                Text("Process row counts and CPU percentage mode are configured under General.")
+                    .font(Chrome.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
         }
     }
 

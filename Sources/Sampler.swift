@@ -466,7 +466,8 @@ final class Sampler: ObservableObject {
         s.diskReadPeak = diskReadPeak
         s.diskWritePeak = diskWritePeak
 
-        if heavy || s.volumes.isEmpty || Date().timeIntervalSince(lastVolumesAt) >= 30 {
+        let volInterval: TimeInterval = heavy ? 10 : 30
+        if s.volumes.isEmpty || Date().timeIntervalSince(lastVolumesAt) >= volInterval {
             lastVolumesAt = Date()
             var vols: [VolumeSample] = []
             if let urls = FileManager.default.mountedVolumeURLs(

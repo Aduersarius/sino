@@ -88,6 +88,8 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
     private var lastChips: [MenuChip] = []
     private var catTimer: Timer?
     private var lastCatFrame = -1
+    private var sizeScheduled = false
+    private var lastV2ShapeKey = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyTheme()
@@ -328,7 +330,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         guard extra != nil, let button = item?.button else { return }
         let chips = menuChips()
         extra.chips = chips
-        extra.catAnimated = true
+        extra.catAnimated = prefs.animations
         armCatAnim()
         let h = max(button.bounds.height, 22)
         let w = extra.fittingWidth
@@ -356,12 +358,20 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
                 let live = Set(sampler.snap.memProcesses.map(\.id))
                 killedIds = killedIds.filter { live.contains($0) }
             }
-            sizePopover()
+            if prefs.dropLayout == "v2" {
+                let key = v2ShapeKey()
+                if key != lastV2ShapeKey {
+                    lastV2ShapeKey = key
+                    scheduleSizePopover()
+                }
+            } else {
+                scheduleSizePopover()
+            }
         }
     }
 
     func armCatAnim() {
-        let on = prefs.bar.contains("cat")
+        let on = prefs.bar.contains("cat") && prefs.animations
         if on {
             guard catTimer == nil else { return }
             scheduleCatTick()
@@ -386,7 +396,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
 
     func tickCat(step: Int) {
         catTimer = nil
-        guard prefs.bar.contains("cat") else { return }
+        guard prefs.bar.contains("cat"), prefs.animations else { return }
         extra.catTick = (extra.catTick + step) % CatAnim.cycleLength
         // Redraw only when the pose changes; the image is otherwise identical (and costly to rasterize).
         if let button = item?.button, extra.catFrame != lastCatFrame {
@@ -585,17 +595,59 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         return out
     }
 
+    private func v2ShapeKey() -> String {
+        let s = sampler.snap
+        let vpn = VpnManager.shared
+        return [
+            "\(s.fans.count)",
+            s.temps.isEmpty ? "0" : "1",
+            "\(min(s.volumes.count, 3))",
+            s.netTopName == "—" ? "0" : "1",
+            s.ramSwapTotal > 0 ? "1" : "0",
+            "\(min(s.energyProcesses.count, 3))",
+            (s.systemLoadW > 0 || s.adapterPowerW > 0) ? "1" : "0",
+            s.wifi ? "1" : "0",
+            s.netGeo.location == "—" ? "0" : "1",
+            vpn.enabled ? "1" : "0",
+            "\(min(vpn.nodes.count, 5))",
+            vpn.binaryReady ? "1" : "0",
+            (vpn.lastError?.isEmpty == false) ? "1" : "0",
+            Updater.shared.availableVersion ?? "",
+            "\(prefs.cpuProcCount)",
+            "\(prefs.ramProcCount)",
+            fanMode.rawValue
+        ].joined(separator: "|")
+    }
+
+    private func scheduleSizePopover() {
+        guard !sizeScheduled else { return }
+        sizeScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sizeScheduled = false
+            guard self.dropOpen else { return }
+            self.sizePopover()
+        }
+    }
+
     func sizePopover() {
         guard host != nil, drop != nil else { return }
         host.view.layoutSubtreeIfNeeded()
         var h = host.view.fittingSize.height
         if h < 80 { h = 120 }
         h = min(h, 780)
-        positionDrop(NSSize(width: 268, height: h))
+        let isV2 = prefs.dropLayout == "v2"
+        if isV2 { lastV2ShapeKey = v2ShapeKey() }
+        let w: CGFloat = isV2 ? Dashboard.v2Width : 268
+        positionDrop(NSSize(width: w, height: h))
         for c in catchers { drop.order(.above, relativeTo: c.windowNumber) }
-        refreshCardFrames(host.view)
-        if dropOpen { pickHover() }
-        if panel != nil { showDetail() } else { hideDetail() }
+        if !isV2 {
+            refreshCardFrames(host.view)
+            if dropOpen { pickHover() }
+            if panel != nil { showDetail() } else { hideDetail() }
+        } else {
+            hideDetail()
+        }
     }
 
     func positionDrop(_ size: NSSize) {
@@ -619,7 +671,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func showDetail() {
-        guard drop.isVisible, let panel, detail != nil else { return }
+        guard prefs.dropLayout != "v2", drop.isVisible, let panel, detail != nil else { return }
         if !detailBuilt {
             detailBuilt = true
             detailHost.rootView = AnyView(Dashboard(app: self, mode: .detail))
@@ -1058,6 +1110,8 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
     func showDrop() {
         guard !dropOpen else { return }
         cardFrames.removeAll()
+        lastV2ShapeKey = ""
+        sizeScheduled = false
         ignoreClicksUntil = Date().addingTimeInterval(0.35)
         dropOpen = true
         refreshLowPowerMode()
@@ -1118,12 +1172,18 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         TooltipManager.shared.hideImmediately()
         hideDetail()
         cardFrames.removeAll()
+        lastV2ShapeKey = ""
+        sizeScheduled = false
         procQuery = ""
         procSearchFocused = false
         vanish.removeAll()
         vanishGhosts.removeAll()
         killedIds.removeAll()
         procFieldHost.field.removeFromSuperview()
+        if let p = drop as? DropPanel {
+            p.allowKey = false
+            p.becomesKeyOnlyIfNeeded = true
+        }
         if let p = detail as? DropPanel { p.allowKey = false }
         drop.orderOut(nil)
         panel = nil
@@ -1166,6 +1226,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
         procQuery = ""
         procSearchFocused = false
         procFieldHost.field.removeFromSuperview()
+        if let p = drop as? DropPanel { p.allowKey = false }
         if let p = detail as? DropPanel { p.allowKey = false }
     }
 
@@ -1274,6 +1335,10 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
 
     func pickHover() {
         guard dropOpen else { return }
+        if prefs.dropLayout == "v2" {
+            if panel != nil { setPanel(nil) }
+            return
+        }
         let loc = NSEvent.mouseLocation
         // Gap between main plate and detail is 6pt — keep the side panel alive while crossing it.
         if detail.isVisible, detail.frame.insetBy(dx: -8, dy: -8).contains(loc) {
@@ -1330,17 +1395,25 @@ final class SettingsWindow: NSWindow {
         guard let close = standardWindowButton(.closeButton),
               let minB = standardWindowButton(.miniaturizeButton),
               let zoom = standardWindowButton(.zoomButton) else { return }
-        close.frame.origin.x = 20
-        close.frame.origin.y = 4
-        minB.frame.origin.x = close.frame.maxX + 6
-        minB.frame.origin.y = 4
-        zoom.frame.origin.x = minB.frame.maxX + 6
-        zoom.frame.origin.y = 4
-        zoom.isEnabled = false
+        let cx: CGFloat = 20
+        let y: CGFloat = 4
+        if abs(close.frame.origin.x - cx) > 0.5 || abs(close.frame.origin.y - y) > 0.5 {
+            close.frame.origin = NSPoint(x: cx, y: y)
+        }
+        let mx = close.frame.maxX + 6
+        if abs(minB.frame.origin.x - mx) > 0.5 || abs(minB.frame.origin.y - y) > 0.5 {
+            minB.frame.origin = NSPoint(x: mx, y: y)
+        }
+        let zx = minB.frame.maxX + 6
+        if abs(zoom.frame.origin.x - zx) > 0.5 || abs(zoom.frame.origin.y - y) > 0.5 {
+            zoom.frame.origin = NSPoint(x: zx, y: y)
+        }
+        if zoom.isEnabled { zoom.isEnabled = false }
     }
 }
 
-    func openSettings() {
+    func openSettings(page: String? = nil) {
+        if let page { settingsPage = page }
         hideDrop()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -1493,16 +1566,36 @@ final class ExtraView: NSView {
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
 
-    func makeImage() -> NSImage {
+    func makeImage(scale: CGFloat = 2) -> NSImage {
         let size = NSSize(width: fittingWidth, height: max(bounds.height, 22))
-        let img = NSImage(size: size)
-        img.lockFocusFlipped(true)
-        NSGraphicsContext.current?.imageInterpolation = .none
-        NSColor.clear.set()
-        NSRect(origin: .zero, size: size).fill(using: .copy)
+        let s = max(1, scale.rounded(.up))
+        let pxW = max(1, Int((size.width * s).rounded(.up)))
+        let pxH = max(1, Int((size.height * s).rounded(.up)))
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = CGContext(
+                  data: nil,
+                  width: pxW,
+                  height: pxH,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: cs,
+                  bitmapInfo: bitmapInfo
+              ) else {
+            return NSImage(size: size)
+        }
+        cg.translateBy(x: 0, y: CGFloat(pxH))
+        cg.scaleBy(x: s, y: -s)
+        let prevSize = bounds.size
+        if prevSize != size { bounds = NSRect(origin: .zero, size: size) }
+        let ctx = NSGraphicsContext(cgContext: cg, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .none
         draw(NSRect(origin: .zero, size: size))
-        img.unlockFocus()
-        return img
+        guard let cgImg = cg.makeImage() else { return NSImage(size: size) }
+        return NSImage(cgImage: cgImg, size: size)
     }
 
     // ponytail: name/% stack; battery = Stats xl 26×14, width 30 either way
@@ -2618,14 +2711,17 @@ struct Dashboard: View {
     var pal: Palette { Palette(scheme: app.currentScheme, prefs: app.prefs) }
 
     var body: some View {
+        let isWide = mode == .main && prefs.dropLayout == "v2"
         ZStack(alignment: .top) {
             Group {
-                if mode == .main { mainColumn }
+                if mode == .main {
+                    if prefs.dropLayout == "v2" { v2Pane } else { mainColumn }
+                }
                 else { sideColumn }
             }
             .padding(6)
         }
-        .frame(width: 268)
+        .frame(width: isWide ? Self.v2Width : 268)
         .frame(maxHeight: .infinity, alignment: .top)
         .clipped()
         .background {
@@ -3309,12 +3405,14 @@ struct Dashboard: View {
     }
 
     func fanModeChip(_ title: String, _ mode: FanMode) -> some View {
-        Text(title)
+        let on = app.fanMode == mode
+        return Text(title)
             .font(.system(size: 8.5, weight: .semibold, design: .rounded))
-            .foregroundStyle(app.fanMode == mode ? pal.accent : .secondary)
+            .foregroundStyle(on ? .primary : .secondary)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
-            .background(app.fanMode == mode ? pal.accent.opacity(0.18) : pal.track.opacity(0.8), in: Capsule())
+            .background(on ? pal.accent.opacity(0.32) : pal.track.opacity(0.8), in: Capsule())
+            .overlay(Capsule().stroke(on ? pal.accent.opacity(0.55) : Color.clear, lineWidth: 0.75))
             .overlay {
                 HoverPad(captureHits: true, onClick: {
                     app.setFanMode(mode)
@@ -4351,6 +4449,7 @@ final class CPULoadView: NSView {
 final class SparklineNSView: NSView {
     var values: [Double] = [] {
         didSet {
+            guard values != oldValue else { return }
             targetValues = values
             if currentValues.count != values.count {
                 currentValues = values
@@ -4360,7 +4459,12 @@ final class SparklineNSView: NSView {
             }
         }
     }
-    var color: NSColor = .systemBlue { didSet { needsDisplay = true } }
+    var color: NSColor = .systemBlue {
+        didSet {
+            guard !color.isEqual(oldValue) else { return }
+            needsDisplay = true
+        }
+    }
 
     private var currentValues: [Double] = []
     private var targetValues: [Double] = []
@@ -4387,13 +4491,13 @@ final class SparklineNSView: NSView {
             return
         }
         if animTimer != nil { return }
-        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
             guard let self = self else { t.invalidate(); return }
             var changed = false
             for i in 0..<self.currentValues.count {
                 let diff = self.targetValues[i] - self.currentValues[i]
-                if abs(diff) > 0.001 {
-                    self.currentValues[i] += diff * 0.45
+                if abs(diff) > 0.002 {
+                    self.currentValues[i] += diff * 0.55
                     changed = true
                 } else {
                     self.currentValues[i] = self.targetValues[i]
@@ -4445,6 +4549,7 @@ struct Sparkline: NSViewRepresentable {
 final class NetChartNSView: NSView {
     var up: [Double] = [] {
         didSet {
+            guard up != oldValue else { return }
             targetUp = up
             if curUp.count != up.count { curUp = up; needsDisplay = true }
             else { startAnimationIfNeeded() }
@@ -4452,6 +4557,7 @@ final class NetChartNSView: NSView {
     }
     var down: [Double] = [] {
         didSet {
+            guard down != oldValue else { return }
             targetDown = down
             if curDown.count != down.count { curDown = down; needsDisplay = true }
             else { startAnimationIfNeeded() }
@@ -4489,13 +4595,13 @@ final class NetChartNSView: NSView {
             return
         }
         if animTimer != nil { return }
-        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
             guard let self = self else { t.invalidate(); return }
             var changed = false
             for i in 0..<self.curUp.count {
                 let diff = self.targetUp[i] - self.curUp[i]
-                if abs(diff) > max(0.001, abs(self.targetUp[i]) * 0.001) {
-                    self.curUp[i] += diff * 0.45
+                if abs(diff) > max(0.002, abs(self.targetUp[i]) * 0.002) {
+                    self.curUp[i] += diff * 0.55
                     changed = true
                 } else {
                     self.curUp[i] = self.targetUp[i]
@@ -4503,8 +4609,8 @@ final class NetChartNSView: NSView {
             }
             for i in 0..<self.curDown.count {
                 let diff = self.targetDown[i] - self.curDown[i]
-                if abs(diff) > max(0.001, abs(self.targetDown[i]) * 0.001) {
-                    self.curDown[i] += diff * 0.45
+                if abs(diff) > max(0.002, abs(self.targetDown[i]) * 0.002) {
+                    self.curDown[i] += diff * 0.55
                     changed = true
                 } else {
                     self.curDown[i] = self.targetDown[i]
@@ -4631,7 +4737,7 @@ private let gbFormatter: NumberFormatter = {
     return f
 }()
 
-private func chargeColor(_ v: Double) -> Color {
+func chargeColor(_ v: Double) -> Color {
     let clamped = min(1.0, max(0.0, v))
     if clamped < 0.20 {
         return Color(red: 0.95, green: 0.24, blue: 0.24)
@@ -4644,7 +4750,7 @@ private func chargeColor(_ v: Double) -> Color {
     }
 }
 
-private func formatMinutes(_ m: Int) -> String {
+func formatMinutes(_ m: Int) -> String {
     if m <= 0 { return "Calculating…" }
     let h = m / 60
     let mins = m % 60
@@ -4658,17 +4764,17 @@ private func pct(_ v: Double) -> String {
     "\(Int((min(1, max(0, v)) * 100).rounded()))%"
 }
 
-private func pct0(_ v: Double) -> String {
+func pct0(_ v: Double) -> String {
     (pctFormatter.string(from: NSNumber(value: (v * 100).rounded())) ?? "0") + " %"
 }
-private func pct1(_ v: Double) -> String {
+func pct1(_ v: Double) -> String {
     (pct1Formatter.string(from: NSNumber(value: v * 100)) ?? "0.0") + " %"
 }
-private func bytesGB(_ b: UInt64, giB: Bool = true) -> String {
+func bytesGB(_ b: UInt64, giB: Bool = true) -> String {
     let gb = Double(b) / (giB ? 1_073_741_824.0 : 1_000_000_000.0)
     return (gbFormatter.string(from: NSNumber(value: gb)) ?? "0") + " GB"
 }
-private func rate(_ bps: Double) -> String {
+func rate(_ bps: Double) -> String {
     let v = max(bps, 0)
     if v < 1024 { return String(format: "%.0f B/s", v) }
     if v < 1024 * 1024 {
@@ -4864,7 +4970,7 @@ struct PowerSankeyView: View {
 }
 }
 
-private func watts(_ w: Double) -> String {
+func watts(_ w: Double) -> String {
     if w < 1 { return String(format: "%.0f mW", w * 1000) }
     return String(format: "%.2f W", w)
 }

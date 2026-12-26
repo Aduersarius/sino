@@ -82,13 +82,13 @@ struct FoldGate {
     mutating func reset() { state = .idle }
 }
 
-/// Adaptive lid-sensor poll pacing: 30 Hz while moving, 5 Hz after 2 s still,
+/// Adaptive lid-sensor poll pacing: 30 Hz while moving, 2 Hz after 2 s still,
 /// publishing only when the angle changes.
 struct LidPollPolicy {
     static let activeIntervalMs = 33
     static let activeLeewayMs = 3
-    static let idleIntervalMs = 200
-    static let idleLeewayMs = 40
+    static let idleIntervalMs = 500
+    static let idleLeewayMs = 100
     static let idleAfterNs: UInt64 = 2_000_000_000
 
     enum Rate: Equatable { case active, idle }
