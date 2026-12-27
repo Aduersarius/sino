@@ -139,6 +139,9 @@ final class Sampler: ObservableObject {
 
     func tick() {
         var s = snap
+        s.uptimeSec = ProcessInfo.processInfo.systemUptime
+        var loads = [Double](repeating: 0, count: 3)
+        if getloadavg(&loads, 3) >= 1 { s.loadAvg1 = loads[0] }
         sampleCPU(&s)
         sampleRAM(&s)
         sampleGPU(&s)

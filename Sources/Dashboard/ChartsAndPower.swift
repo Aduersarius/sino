@@ -505,7 +505,11 @@ final class SankeyInterpolator {
         let f = 1.0 - exp(-dt * 12.0)
         dispSourceW += (targetSource - dispSourceW) * f
         dispSysW += (targetSys - dispSysW) * f
-        dispChargeW += (targetCharge - dispChargeW) * f
+        if targetCharge <= 0 {
+            dispChargeW = 0
+        } else {
+            dispChargeW += (targetCharge - dispChargeW) * f
+        }
         return (dispSourceW, dispSysW, dispChargeW)
     }
 }
@@ -547,7 +551,7 @@ struct PowerSankeyView: View {
             let totalSink = sysW + chargeW
             let total = max(sourceW, totalSink, 0.5)
 
-            let splitting = chargeW > 0
+            let splitting = (charging && batteryW > 0) && chargeW > 0.05
             let maxH = splitting ? H * 0.68 : min(18, H * 0.52)
             let srcH = max(8, CGFloat(sourceW / total) * maxH)
             let sysH = max(7, CGFloat(sysW / total) * maxH)

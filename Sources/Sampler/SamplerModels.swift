@@ -129,4 +129,6 @@ struct Snapshot {
     var processes: [ProcSample] = []
     var memProcesses: [ProcSample] = []
     var energyProcesses: [ProcSample] = []
+    var uptimeSec: TimeInterval = 0
+    var loadAvg1: Double = 0
 }

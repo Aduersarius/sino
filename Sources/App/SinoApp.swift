@@ -608,6 +608,7 @@ final class App: NSObject, NSApplicationDelegate, ObservableObject {
             s.ramSwapTotal > 0 ? "1" : "0",
             "\(min(s.energyProcesses.count, 3))",
             (s.systemLoadW > 0 || s.adapterPowerW > 0) ? "1" : "0",
+            (s.charging && s.batteryPowerW > 0) ? "1" : "0",
             s.wifi ? "1" : "0",
             s.netGeo.location == "—" ? "0" : "1",
             vpn.enabled ? "1" : "0",
