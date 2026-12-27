@@ -1,6 +1,6 @@
 import SwiftUI
 
-private func compactVpnNodeName(_ raw: String) -> String {
+func compactVpnNodeName(_ raw: String) -> String {
     if let idx = raw.range(of: " (")?.lowerBound {
         let head = String(raw[..<idx]).trimmingCharacters(in: .whitespaces)
         if !head.isEmpty { return head }
@@ -137,8 +137,21 @@ struct VpnDetailCard: View {
     var body: some View {
         if vpn.enabled {
             Card("VPN", "lock.shield", pal) {
-                if !vpn.binaryReady {
+                if !vpn.binaryReady && (vpn.transport == .proxy || !vpn.tunHelperReady) {
                     Text("Missing Xray in ~/Library/Application Support/Sino/bin")
+                        .font(Palette.tiny)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if vpn.transport == .tun && !vpn.tunHelperReady {
+                    Text(vpn.tunHelperNeedsUpdate
+                         ? "Update TUN helper in Settings → VPN → Runtime."
+                         : "Install TUN helper in Settings → VPN → Runtime.")
+                        .font(Palette.tiny)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if vpn.transport == .tun, !vpn.connected, let conflict = vpn.conflictingTun {
+                    Text("Another TUN (\(conflict)) owns the default route.")
                         .font(Palette.tiny)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -215,8 +228,8 @@ struct VpnSettingsView: View {
     let dark: Bool
 
     private let transportTip = """
-    System Proxy: local SOCKS5/HTTP (10808/10809), no admin prompt, auto-restores on quit. Covers browsers & most GUI apps (skips raw UDP and CLI tools).
-    TUN (Admin): virtual utun42 (198.19.250.1/30) captures all traffic incl. CLI, games & UDP (keeps 10/8 and 100.64/10 intact). Admin prompt on start/stop.
+    System Proxy: local SOCKS5/HTTP (20808/20809), no admin prompt, auto-restores on quit. Covers browsers & most GUI apps (skips raw UDP and CLI tools).
+    TUN (Admin): virtual utun42 (198.19.250.1/30) captures all traffic incl. CLI, games & UDP (keeps 10/8 and 100.64/10 intact). One-time helper install; no admin prompt on connect/disconnect.
     """
 
     private func group(_ title: String, @ViewBuilder content: () -> some View) -> some View {
@@ -490,6 +503,46 @@ struct VpnSettingsView: View {
                         tint: vpn.hasGeoAssets ? Color(red: 0.16, green: 0.68, blue: 0.45) : .secondary
                     )
                 }
+                Divider().padding(.leading, 14)
+                SettingsRow(title: "TUN helper") {
+                    HStack(spacing: 8) {
+                        badge(
+                            vpn.tunHelperReady ? "Ready" : (vpn.tunHelperNeedsUpdate ? "Update" : "Not installed"),
+                            tint: vpn.tunHelperReady ? Color(red: 0.16, green: 0.68, blue: 0.45) : (vpn.tunHelperNeedsUpdate ? .orange : .secondary)
+                        )
+                        if vpn.tunHelperInstalled {
+                            if vpn.tunHelperNeedsUpdate {
+                                Button(vpn.tunHelperBusy ? "Working…" : "Update") {
+                                    vpn.installTunHelper()
+                                }
+                                .disabled(vpn.tunHelperBusy || vpn.busy || !vpn.binaryReady)
+                            } else {
+                                Button("Sync Xray") {
+                                    vpn.syncTunCore()
+                                }
+                                .disabled(vpn.tunHelperBusy || vpn.busy || !vpn.binaryReady)
+                                .help("Copy updated local Xray and geo assets into the root-owned TUN helper directory.")
+                            }
+                            Button("Uninstall") {
+                                vpn.uninstallTunHelper()
+                            }
+                            .disabled(vpn.tunHelperBusy || vpn.busy)
+                        } else {
+                            Button(vpn.tunHelperBusy ? "Installing…" : "Install") {
+                                vpn.installTunHelper()
+                            }
+                            .disabled(vpn.tunHelperBusy || vpn.busy || !vpn.binaryReady)
+                        }
+                    }
+                }
+                if vpn.transport == .tun, !vpn.connected, let conflict = vpn.conflictingTun {
+                    Divider().padding(.leading, 14)
+                    Text("Warning: \(conflict) already owns the default route. Disconnect it before starting Sino TUN.")
+                        .font(Chrome.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
             }
 
             group("Status") {
@@ -504,7 +557,7 @@ struct VpnSettingsView: View {
                         Button(vpn.busy ? "Working…" : (vpn.connected ? "Disconnect" : "Connect")) {
                             vpn.toggle()
                         }
-                        .disabled(vpn.busy || !vpn.binaryReady || vpn.selectedNode == nil)
+                        .disabled(vpn.busy || vpn.selectedNode == nil || (vpn.transport == .proxy && !vpn.binaryReady))
                     }
                 }
                 Divider().padding(.leading, 14)
@@ -531,6 +584,7 @@ struct VpnSettingsView: View {
         }
         .onAppear {
             vpn.refreshBinaryStatus()
+            vpn.refreshTunHelperStatus()
             vpn.reloadRules()
         }
     }

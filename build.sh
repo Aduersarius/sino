@@ -31,6 +31,17 @@ if [ ! -f "$HELPER_BIN" ] || [ "$ROOT/Sources/smcwrite.c" -nt "$HELPER_BIN" ]; t
 fi
 cp "$HELPER_BIN" "$APP/Contents/Resources/sino-smcwrite"
 
+# Rebuild vpnd helper only when its source changes.
+VPND_BIN="$CACHE/sino-vpnd"
+if [ ! -f "$VPND_BIN" ] || [ "$ROOT/Sources/vpnd.c" -nt "$VPND_BIN" ]; then
+  cc -Wall -Wextra -Werror -O2 -o "$VPND_BIN" "$ROOT/Sources/vpnd.c" \
+    -isysroot "$SDK" -target "$TARGET" \
+    -framework CoreFoundation -framework Security -lbsm
+  codesign -s "$SIGN_ID" --force --identifier com.lov3u.sino.vpnd "$VPND_BIN" >/dev/null
+  if [ "$SIGN_ID" = "-" ]; then echo 'warning: no "Sino Dev" identity — TUN daemon will refuse unsigned callers'; fi
+fi
+cp "$VPND_BIN" "$APP/Contents/Resources/sino-vpnd"
+
 # Rebuild SMC.o only when SMC.c or SMC.h changes.
 SMC_OBJ="$CACHE/SMC.o"
 if [ ! -f "$SMC_OBJ" ] || [ "$ROOT/Sources/SMC.c" -nt "$SMC_OBJ" ] || [ "$ROOT/Sources/SMC.h" -nt "$SMC_OBJ" ]; then
@@ -63,6 +74,7 @@ SWIFT_FILES=(
   "$ROOT/Sources/Settings/SettingsChrome.swift"
   "$ROOT/Sources/Settings/Onboarding.swift"
   "$ROOT/Sources/VPN/VpnCore.swift"
+  "$ROOT/Sources/VPN/VpnDaemonClient.swift"
   "$ROOT/Sources/VPN/VpnManager.swift"
   "$ROOT/Sources/VPN/VpnSystemProxy.swift"
   "$ROOT/Sources/VPN/VpnViews.swift"
@@ -130,6 +142,7 @@ rm -rf "$ROOT/Pulse.app" "$ROOT/dist/Pulse.app" "$ROOT/Sino.app"
 mkdir -p "$ROOTAPP/Contents/MacOS" "$ROOTAPP/Contents/Resources"
 cp "$BIN" "$ROOTAPP/Contents/MacOS/Sino"
 cp "$HELPER_BIN" "$ROOTAPP/Contents/Resources/sino-smcwrite"
+cp "$VPND_BIN" "$ROOTAPP/Contents/Resources/sino-vpnd"
 cp "$ROOT/Info.plist" "$ROOTAPP/Contents/Info.plist"
 cp "$ROOT/Assets/AppIcon.icns" "$ROOTAPP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/Sources/Fold.metal" "$ROOTAPP/Contents/Resources/Fold.metal"

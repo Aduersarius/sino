@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SystemConfiguration
 
 extension VpnManager {
     // MARK: - Crash Recovery & System Proxy Backup / Apply / Rollback
@@ -13,17 +14,42 @@ extension VpnManager {
                     self.lastError = "Recovered stale proxy failed: \(err)"
                 }
             }
-            if self.isPidAlive(from: self.tunPidURL),
-               let raw = try? String(contentsOf: self.tunPidURL, encoding: .utf8),
-               let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                self.tunPID = pid
-                DispatchQueue.main.async {
+            self.syncTunDaemonState(onRecovery: true)
+        }
+    }
+
+    func syncTunDaemonState(onRecovery: Bool = false) {
+        let ver = VpnDaemonClient.version()
+        guard let ver, ver > 0 else {
+            self.tunActive = false
+            DispatchQueue.main.async {
+                self.tunHelperInstalled = false
+                self.tunHelperVersion = 0
+            }
+            return
+        }
+        let status = try? VpnDaemonClient.status()
+        let running = status?.running ?? false
+        let dnsBackupPending = status?.dnsBackup ?? false
+        self.tunActive = running
+        DispatchQueue.main.async {
+            self.tunHelperInstalled = true
+            self.tunHelperVersion = ver
+            if onRecovery {
+                if running {
                     self.transport = .tun
+                    if let svc = status?.service, !svc.isEmpty {
+                        self.activeService = svc
+                    }
+                    if let iface = status?.iface, !iface.isEmpty {
+                        self.activeInterface = iface
+                    }
                     self.connected = true
-                    self.lastError = "Detected running TUN session from previous launch."
+                    self.lastError = nil
+                    self.probeConnection(reportErrors: false)
+                } else if dnsBackupPending {
+                    self.lastError = "Previous TUN DNS backup is pending recovery. Click Disconnect to retry."
                 }
-            } else {
-                try? FileManager.default.removeItem(at: self.tunPidURL)
             }
         }
     }
@@ -123,13 +149,59 @@ extension VpnManager {
 
     @discardableResult
     func detectNetworkContextSync() -> (interface: String?, service: String) {
-        let iface = Self.detectPhysicalInterface(netstatOutput: runSync("/usr/sbin/netstat", ["-rn", "-f", "inet"]).stdout)
+        let netstat = runSync("/usr/sbin/netstat", ["-rn", "-f", "inet"]).stdout
+        let iface = Self.detectPhysicalInterface(netstatOutput: netstat)
+        let conflict = Self.detectConflictingTunInterface(netstatOutput: netstat, excludingTun: tunName)
         let svc = Self.serviceName(forDevice: iface, hardwarePortsOutput: runSync("/usr/sbin/networksetup", ["-listallhardwareports"]).stdout) ?? "Wi-Fi"
         DispatchQueue.main.async {
             self.activeInterface = iface
             self.activeService = svc
+            self.conflictingTun = conflict
         }
         return (iface, svc)
+    }
+
+    func resolveUpstreamDNSSync(interface: String?, service: String) -> String {
+        var candidates = Self.dynamicStoreDNSServers(forInterface: interface)
+        let nsOut = runSync("/usr/sbin/networksetup", ["-getdnsservers", service]).stdout
+        candidates.append(contentsOf: VpnDnsParser.parseServers(nsOut))
+        return VpnDnsParser.selectUpstreamServer(from: candidates, fallback: VpnDnsParser.defaultFallbackIP)
+    }
+
+    static func dynamicStoreDNSServers(forInterface iface: String?) -> [String] {
+        guard let iface, !iface.isEmpty,
+              let store = SCDynamicStoreCreate(nil, "com.lov3u.sino.vpn" as CFString, nil, nil),
+              let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/IPv4" as CFString) as? [String] else {
+            return []
+        }
+        var out: [String] = []
+        for key in keys {
+            guard let ipv4Dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                  let dev = ipv4Dict["InterfaceName"] as? String,
+                  dev == iface else {
+                continue
+            }
+            let dnsKey = key.replacingOccurrences(of: "/IPv4", with: "/DNS")
+            if let dnsDict = SCDynamicStoreCopyValue(store, dnsKey as CFString) as? [String: Any],
+               let addrs = dnsDict["ServerAddresses"] as? [String] {
+                out.append(contentsOf: addrs)
+            }
+        }
+        return out
+    }
+
+    static func detectConflictingTunInterface(netstatOutput: String, excludingTun: String) -> String? {
+        for line in netstatOutput.components(separatedBy: .newlines) {
+            let cols = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard cols.count >= 4 else { continue }
+            let dest = cols[0]
+            guard dest == "default" || dest == "0/1" || dest == "128.0/1" || dest == "0.0.0.0/1" || dest == "128.0.0.0/1" else { continue }
+            let iface = cols[3]
+            if iface.hasPrefix("utun") && iface != excludingTun {
+                return iface
+            }
+        }
+        return nil
     }
 
     static func detectPhysicalInterface(netstatOutput: String) -> String? {
@@ -202,17 +274,6 @@ extension VpnManager {
         text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .last { !$0.isEmpty } ?? ""
-    }
-
-    static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    static func appleScriptQuote(_ s: String) -> String {
-        let esc = s
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"" + esc + "\""
     }
 
     func runSync(_ path: String, _ args: [String], env: [String: String]? = nil) -> (code: Int32, stdout: String, stderr: String) {

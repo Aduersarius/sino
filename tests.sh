@@ -21,3 +21,10 @@ cc -Wall -Wextra -Werror -O2 \
   -framework IOKit -framework CoreFoundation \
   -o "$TMP/smcdecode"
 "$TMP/smcdecode"
+
+cc -Wall -Wextra -Werror -O2 \
+  -isysroot "$SDK" -target arm64-apple-macos14.0 \
+  "$ROOT/Tests/vpndTests.c" \
+  -framework CoreFoundation -framework Security -lbsm \
+  -o "$TMP/vpndtests"
+"$TMP/vpndtests"

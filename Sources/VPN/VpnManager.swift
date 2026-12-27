@@ -6,8 +6,8 @@ import Foundation
 final class VpnManager: ObservableObject {
     static let shared = VpnManager()
 
-    let socksPort = 10808
-    let httpPort = 10809
+    let socksPort = 20808
+    let httpPort = 20809
     let tunName = "utun42"
 
     @Published var enabled: Bool {
@@ -47,6 +47,10 @@ final class VpnManager: ObservableObject {
     @Published var latencyMs: Int? = nil
     @Published var activeService = "Wi-Fi"
     @Published var activeInterface: String? = nil
+    @Published var conflictingTun: String? = nil
+    @Published var tunHelperInstalled = false
+    @Published var tunHelperVersion = 0
+    @Published var tunHelperBusy = false
     @Published var lastError: String? = nil
     @Published var rules: VpnRules = .defaultRules
     @Published var rulesDirty = false
@@ -55,12 +59,25 @@ final class VpnManager: ObservableObject {
     @Published var ruleTab: VpnRuleBucket = .proxy
     @Published var ruleError: String? = nil
 
+    var tunHelperReady: Bool {
+        tunHelperInstalled && tunHelperVersion >= VpnDaemonClient.expectedHelperVersion
+    }
+
+    var tunHelperNeedsUpdate: Bool {
+        tunHelperInstalled && tunHelperVersion < VpnDaemonClient.expectedHelperVersion
+    }
+
     // All mutable runtime process state below is accessed strictly on `queue`.
     let queue = DispatchQueue(label: "com.lov3u.sino.vpn", qos: .userInitiated)
     var proc: Process?
     var logHandle: FileHandle?
-    var tunPID: pid_t?
-    var stopping = false
+    var tunActive = false
+    private let stopLock = NSLock()
+    private var _stopping = false
+    var stopping: Bool {
+        get { stopLock.lock(); defer { stopLock.unlock() }; return _stopping }
+        set { stopLock.lock(); _stopping = newValue; stopLock.unlock() }
+    }
     // Main-thread probe scheduling state.
     var probeTimer: Timer?
     var probeInFlight = false
@@ -80,9 +97,7 @@ final class VpnManager: ObservableObject {
     var configURL: URL { appSupportDir.appendingPathComponent("vpn-config.json") }
     var backupURL: URL { appSupportDir.appendingPathComponent("vpn-proxy-backup.json") }
     var proxyLogURL: URL { appSupportDir.appendingPathComponent("vpn-xray-proxy.log") }
-    var tunLogURL: URL { appSupportDir.appendingPathComponent("vpn-xray-tun.log") }
     var proxyPidURL: URL { appSupportDir.appendingPathComponent("vpn-proxy.pid") }
-    var tunPidURL: URL { appSupportDir.appendingPathComponent("vpn-tun.pid") }
 
     var selectedNode: VpnNode? {
         nodes.first { $0.id == selectedNodeId } ?? nodes.first
@@ -263,6 +278,91 @@ final class VpnManager: ObservableObject {
         }
     }
 
+    func refreshTunHelperStatus() {
+        queue.async { [weak self] in
+            self?.syncTunDaemonState(onRecovery: false)
+        }
+    }
+
+    func installTunHelper() {
+        guard !tunHelperBusy, !busy else { return }
+        guard binaryReady else {
+            lastError = "Missing Xray binary at \(xrayURL.path)."
+            return
+        }
+        tunHelperBusy = true
+        lastError = nil
+        let srcDir = binDir.path
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = VpnDaemonClient.installHelper(srcBinDir: srcDir)
+            let ver = res.ok ? (VpnDaemonClient.version() ?? 0) : 0
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.tunHelperBusy = false
+                if res.ok {
+                    self.tunHelperInstalled = ver > 0
+                    self.tunHelperVersion = ver
+                    self.lastError = nil
+                    self.refreshTunHelperStatus()
+                } else {
+                    self.lastError = res.error ?? "TUN helper install failed."
+                    self.refreshTunHelperStatus()
+                }
+            }
+        }
+    }
+
+    func syncTunCore() {
+        guard !tunHelperBusy, !busy else { return }
+        guard binaryReady else {
+            lastError = "Missing Xray binary at \(xrayURL.path)."
+            return
+        }
+        tunHelperBusy = true
+        lastError = nil
+        let srcDir = binDir.path
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = VpnDaemonClient.syncCore(srcBinDir: srcDir)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.tunHelperBusy = false
+                if res.ok {
+                    self.lastError = nil
+                    self.refreshTunHelperStatus()
+                } else {
+                    self.lastError = res.error ?? "TUN Xray sync failed."
+                }
+            }
+        }
+    }
+
+    func uninstallTunHelper() {
+        guard !tunHelperBusy, !busy else { return }
+        tunHelperBusy = true
+        lastError = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = VpnDaemonClient.uninstallHelper()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.tunHelperBusy = false
+                if res.ok {
+                    self.queue.async { self.tunActive = false }
+                    self.tunHelperInstalled = false
+                    self.tunHelperVersion = 0
+                    if self.transport == .tun && self.connected {
+                        self.connected = false
+                        self.exitIP = "—"
+                        self.latencyMs = nil
+                    }
+                    self.lastError = nil
+                } else {
+                    self.lastError = res.error ?? "TUN helper uninstall failed."
+                    self.refreshTunHelperStatus()
+                }
+            }
+        }
+    }
+
     func baseEnv() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         env["GODEBUG"] = "multipathtcp=0"
@@ -380,12 +480,20 @@ final class VpnManager: ObservableObject {
 
     func start() {
         guard !busy, !connected else { return }
-        guard binaryReady else {
+        if transport == .proxy && !binaryReady {
             lastError = "Missing Xray binary at \(xrayURL.path)."
             return
         }
         guard let node = selectedNode else {
             lastError = "No node selected. Refresh subscription first."
+            return
+        }
+        if transport == .tun && !tunHelperInstalled && !VpnDaemonClient.socketExists {
+            lastError = "TUN helper is not installed. Open Settings → VPN → Runtime to install it."
+            return
+        }
+        if transport == .tun && tunHelperNeedsUpdate {
+            lastError = "TUN helper needs an update. Open Settings → VPN → Runtime and click Update."
             return
         }
 
@@ -407,8 +515,20 @@ final class VpnManager: ObservableObject {
             // Ensure no orphaned proxy daemon is holding our ports before starting
             self.cleanupStaleProxyProcessSync()
 
-            if self.isPidAlive(from: self.tunPidURL) {
-                self.finishStartError("A previous TUN process is still running. Press Disconnect first.")
+            if VpnDaemonClient.socketExists, let st = try? VpnDaemonClient.status(), st.running {
+                self.tunActive = true
+                DispatchQueue.main.async {
+                    self.transport = .tun
+                    self.connected = true
+                    self.busy = false
+                    self.lastError = "A previous TUN session is still running. Press Disconnect first."
+                }
+                return
+            }
+
+            if self.isPortOpen(self.socksPort) || self.isPortOpen(self.httpPort) {
+                let busyPort = self.isPortOpen(self.httpPort) ? self.httpPort : self.socksPort
+                self.finishStartError("Local port \(busyPort) is already in use by another app.")
                 return
             }
 
@@ -419,11 +539,62 @@ final class VpnManager: ObservableObject {
                 self.rulesDirty = false
             }
 
+            if curTransport == .tun {
+                guard let ver = VpnDaemonClient.version(), ver > 0 else {
+                    DispatchQueue.main.async {
+                        self.tunHelperInstalled = false
+                        self.tunHelperVersion = 0
+                    }
+                    self.finishStartError("TUN helper is not installed. Open Settings → VPN → Runtime to install it.")
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.tunHelperInstalled = true
+                    self.tunHelperVersion = ver
+                }
+                guard ver >= VpnDaemonClient.expectedHelperVersion else {
+                    self.finishStartError("TUN helper needs an update. Open Settings → VPN → Runtime and click Update.")
+                    return
+                }
+                guard let iface = netCtx.interface, VpnDaemonClient.isValidInterface(iface) else {
+                    self.finishStartError("Could not detect active physical network interface.")
+                    return
+                }
+                let upstreamDNS = self.resolveUpstreamDNSSync(interface: iface, service: netCtx.service)
+                let cfgData: Data
+                do {
+                    cfgData = try VpnConfigBuilder.buildJSONData(
+                        node: node,
+                        mode: curMode,
+                        transport: .tun,
+                        rules: rules,
+                        socksPort: self.socksPort,
+                        httpPort: self.httpPort,
+                        subscriptionHost: curSubHost,
+                        outboundInterface: iface,
+                        hasGeoAssets: curGeo,
+                        tunName: self.tunName,
+                        hijackDNS: true,
+                        dnsListenPort: 53,
+                        directDnsOverride: upstreamDNS
+                    )
+                } catch {
+                    self.finishStartError("Failed to build Xray config: \(error.localizedDescription)")
+                    return
+                }
+                if self.stopping {
+                    self.finishStartError("Start cancelled.")
+                    return
+                }
+                self.startTun(configData: cfgData, interface: iface, service: netCtx.service)
+                return
+            }
+
             do {
                 let cfgData = try VpnConfigBuilder.buildJSONData(
                     node: node,
                     mode: curMode,
-                    transport: curTransport,
+                    transport: .proxy,
                     rules: rules,
                     socksPort: self.socksPort,
                     httpPort: self.httpPort,
@@ -450,11 +621,7 @@ final class VpnManager: ObservableObject {
                 return
             }
 
-            if curTransport == .tun {
-                self.startTun()
-            } else {
-                self.startProxy(rules: rules, applyProxy: curApplyProxy, service: netCtx.service)
-            }
+            self.startProxy(rules: rules, applyProxy: curApplyProxy, service: netCtx.service)
         }
     }
 
@@ -540,40 +707,48 @@ final class VpnManager: ObservableObject {
         }
     }
 
-    func startTun() {
-        let binEsc = Self.shellQuote(xrayURL.path)
-        let cfgEsc = Self.shellQuote(configURL.path)
-        let logEsc = Self.shellQuote(tunLogURL.path)
-        let pidEsc = Self.shellQuote(tunPidURL.path)
-        let assetEsc = Self.shellQuote(binDir.path)
-
-        let shellCmd = "umask 077; GODEBUG=multipathtcp=0 XRAY_LOCATION_ASSET=\(assetEsc) nohup \(binEsc) run -c \(cfgEsc) >\(logEsc) 2>&1 < /dev/null & echo $! > \(pidEsc)"
-        let appleScript = "do shell script \(Self.appleScriptQuote(shellCmd)) with administrator privileges"
-
-        let r = runSync("/usr/bin/osascript", ["-e", appleScript], env: nil)
-        if r.code != 0 {
-            let msg = Self.lastNonEmptyLine(r.stderr.isEmpty ? r.stdout : r.stderr)
-            finishStartError(msg.lowercased().contains("cancel") ? "Admin prompt cancelled." : "TUN launch failed: \(msg)")
-            return
-        }
-
-        if let rawPid = try? String(contentsOf: tunPidURL, encoding: .utf8),
-           let parsed = Int32(rawPid.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            self.tunPID = parsed
-        }
-
-        guard waitForLocalPort(httpPort, timeout: 5.0) else {
-            let tail = readLogTail(tunLogURL)
-            _ = stopTunSync(interactive: false)
-            finishStartError(tail.isEmpty ? "TUN mode failed to start." : "TUN failed: \(tail)")
-            return
-        }
-
-        DispatchQueue.main.async {
-            self.connected = true
-            self.busy = false
-            self.lastError = nil
-            self.probeConnection()
+    func startTun(configData: Data, interface: String, service: String) {
+        do {
+            _ = try VpnDaemonClient.start(
+                iface: interface,
+                httpPort: httpPort,
+                service: service,
+                configData: configData,
+                timeoutSec: 12
+            )
+            if stopping {
+                try? VpnDaemonClient.stop(timeoutSec: 3)
+                tunActive = false
+                finishStartError("Start cancelled.")
+                return
+            }
+            tunActive = true
+            DispatchQueue.main.async {
+                self.connected = true
+                self.busy = false
+                self.lastError = nil
+                self.probeConnection()
+            }
+        } catch let err as VpnDaemonError {
+            if case .socketUnavailable = err {
+                DispatchQueue.main.async {
+                    self.tunHelperInstalled = false
+                    self.tunHelperVersion = 0
+                }
+                finishStartError("TUN helper is not running. Open Settings → VPN → Runtime to install it.")
+                return
+            }
+            let logTail = Self.lastNonEmptyLine(VpnDaemonClient.logTail(timeoutSec: 2))
+            let msg = err.localizedDescription
+            let full: String
+            if !logTail.isEmpty && !msg.contains(logTail) {
+                full = msg.isEmpty ? "TUN failed: \(logTail)" : "TUN failed: \(msg) — \(logTail)"
+            } else {
+                full = msg.isEmpty ? "TUN mode failed to start." : "TUN failed: \(msg)"
+            }
+            finishStartError(full)
+        } catch {
+            finishStartError("TUN failed: \(error.localizedDescription)")
         }
     }
 
@@ -588,34 +763,45 @@ final class VpnManager: ObservableObject {
             self.stopping = true
             let rollbackErr = self.restoreProxyIfNeededSync()
             self.terminateProxyProcessSync()
-            let tunStopped = self.stopTunSync(interactive: true)
-            let tunStillRunning = !tunStopped
+            let tunErr = self.stopTunViaDaemonSync(timeoutSec: 3)
+            let tunStillRunning = self.tunActive
             DispatchQueue.main.async {
                 self.busy = false
                 if let rollbackErr {
                     self.lastError = "Proxy rollback failed: \(rollbackErr)"
-                } else if tunStillRunning {
-                    self.connected = true
-                    self.lastError = "TUN process is still running; approve the admin prompt to disconnect."
+                } else if let tunErr {
+                    self.connected = tunStillRunning
+                    self.lastError = "TUN stop failed: \(tunErr)"
                 } else {
                     self.connected = false
                     self.exitIP = "—"
                     self.latencyMs = nil
-                    if rollbackErr == nil { self.lastError = nil }
+                    self.lastError = nil
                 }
                 completion?()
             }
         }
     }
 
-    /// Synchronous cleanup called from `NSApplication.willTerminateNotification`.
+    /// Synchronous bounded cleanup (<= 3s) called from `NSApplication.willTerminateNotification`.
     func stopSync() {
-        queue.sync {
-            stopping = true
-            _ = restoreProxyIfNeededSync()
-            terminateProxyProcessSync()
-            _ = stopTunSync(interactive: false)
+        stopping = true
+        let group = DispatchGroup()
+        group.enter()
+        queue.async { [weak self] in
+            defer { group.leave() }
+            guard let self else { return }
+            _ = self.restoreProxyIfNeededSync()
+            self.terminateProxyProcessSync()
         }
+        if VpnDaemonClient.socketExists {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                try? VpnDaemonClient.stop(timeoutSec: 2)
+            }
+        }
+        _ = group.wait(timeout: .now() + 2.8)
     }
 
     func terminateProxyProcessSync() {
@@ -638,57 +824,34 @@ final class VpnManager: ObservableObject {
         cleanupStaleProxyProcessSync()
     }
 
-    /// Returns `true` when no TUN process remains running (or PID file is absent/stale).
-    func stopTunSync(interactive: Bool) -> Bool {
-        var pid = tunPID
-        if pid == nil, let raw = try? String(contentsOf: tunPidURL, encoding: .utf8) {
-            pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    /// Returns `nil` when stopped cleanly (or daemon is absent); error string if STOP/DNS restore failed.
+    func stopTunViaDaemonSync(timeoutSec: Int) -> String? {
+        guard tunActive || VpnDaemonClient.socketExists else {
+            tunActive = false
+            return nil
         }
-        guard let pid, pid > 1 else {
-            tunPID = nil
-            try? FileManager.default.removeItem(at: tunPidURL)
-            return true
-        }
-        if !isProcessAlive(pid) || !isXrayProcess(pid) {
-            tunPID = nil
-            try? FileManager.default.removeItem(at: tunPidURL)
-            return true
-        }
-        if kill(pid, SIGTERM) != 0 && errno == EPERM {
-            guard interactive else {
-                // Keep tunPidURL intact so next launch/disconnect knows root TUN is still alive.
-                return false
+        do {
+            try VpnDaemonClient.stop(timeoutSec: timeoutSec)
+            tunActive = false
+            return nil
+        } catch let err as VpnDaemonError {
+            if case .socketUnavailable = err {
+                tunActive = false
+                return nil
             }
-            let cmd = "kill -TERM \(pid) 2>/dev/null || true"
-            let r = runSync("/usr/bin/osascript", ["-e", "do shell script \(Self.appleScriptQuote(cmd)) with administrator privileges"], env: nil)
-            if r.code != 0 {
-                return false
+            if let st = try? VpnDaemonClient.status(timeoutSec: 1) {
+                tunActive = st.running
             }
+            return err.localizedDescription
+        } catch {
+            return error.localizedDescription
         }
-        let deadline = Date().addingTimeInterval(1.5)
-        while isProcessAlive(pid) && Date() < deadline {
-            usleep(100_000)
-        }
-        if isProcessAlive(pid) {
-            return false
-        }
-        tunPID = nil
-        try? FileManager.default.removeItem(at: tunPidURL)
-        return true
     }
 
     func isProcessAlive(_ pid: pid_t) -> Bool {
         guard pid > 1 else { return false }
         if kill(pid, 0) == 0 { return true }
         return errno == EPERM
-    }
-
-    func isPidAlive(from url: URL) -> Bool {
-        guard let raw = try? String(contentsOf: url, encoding: .utf8),
-              let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return false
-        }
-        return isProcessAlive(pid)
     }
 
     func isXrayProcess(_ pid: pid_t) -> Bool {
@@ -746,8 +909,34 @@ final class VpnManager: ObservableObject {
         guard !probeInFlight else { return }
         guard let url = URL(string: "https://api.ipify.org") else { return }
         probeInFlight = true
+        let isTun = transport == .tun
         let port = httpPort
         let start = Date()
+        if isTun {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else { return }
+                let st = try? VpnDaemonClient.status(timeoutSec: 2)
+                if let st, !st.running {
+                    let tail = Self.lastNonEmptyLine(VpnDaemonClient.logTail(timeoutSec: 2))
+                    self.queue.async { self.tunActive = false }
+                    DispatchQueue.main.async {
+                        self.probeInFlight = false
+                        guard self.connected, self.transport == .tun else { return }
+                        self.connected = false
+                        self.exitIP = "—"
+                        self.latencyMs = nil
+                        self.lastError = tail.isEmpty ? "TUN daemon stopped unexpectedly." : "TUN stopped: \(tail)"
+                    }
+                    return
+                }
+                self.runIpProbe(url: url, port: port, start: start, reportErrors: reportErrors)
+            }
+            return
+        }
+        runIpProbe(url: url, port: port, start: start, reportErrors: reportErrors)
+    }
+
+    private func runIpProbe(url: URL, port: Int, start: Date, reportErrors: Bool) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 8
         cfg.timeoutIntervalForResource = 10

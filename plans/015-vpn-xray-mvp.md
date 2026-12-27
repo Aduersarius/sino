@@ -15,7 +15,7 @@ Sino already monitors network interfaces, public IP, and Wi-Fi details. Adding a
    - Non-secret UI preferences (`enabled`, `mode`, `transportMode`, `selectedNodeId`, `applySystemProxy`) live in `UserDefaults`.
    - `vpnEnabled` defaults to `false` so existing Sino users see zero visual change unless they enable VPN in Settings.
 3. **Two transport modes:**
-   - **`proxy` (default, zero root):** Xray listens on `127.0.0.1:10808` (SOCKS5) and `127.0.0.1:10809` (HTTP). Optionally configures active macOS service proxy via `networksetup`, saving prior state to `vpn-proxy-backup.json` (`0600`). Rollback runs synchronously on stop, quit (`willTerminateNotification`), and next-launch recovery if a stale backup exists with no running child.
+   - **`proxy` (default, zero root):** Xray listens on `127.0.0.1:20808` (SOCKS5) and `127.0.0.1:20809` (HTTP). Optionally configures active macOS service proxy via `networksetup`, saving prior state to `vpn-proxy-backup.json` (`0600`). Rollback runs synchronously on stop, quit (`willTerminateNotification`), and next-launch recovery if a stale backup exists with no running child.
    - **`tun` (opt-in, admin prompt):** Uses Xray native macOS `protocol: "tun"` (`utun42`, `198.19.250.1/30` to avoid colliding with `10.0.0.0/8` / `100.64.0.0/10` corp overlays), `autoSystemRoutingTable`, and `autoOutboundsInterface` pointing at the primary physical interface. Launched via `osascript` admin elevation because macOS `utun` requires root without `NEPacketTunnelProvider`.
 4. **Routing precedence & DNS:**
    - `priorityDirectDomains` / `priorityDirectIPs`, active node host/IP, and subscription host -> `direct` (prevents loops and beats parent wildcard proxy rules).

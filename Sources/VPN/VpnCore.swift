@@ -527,6 +527,62 @@ enum VpnProxyParser {
     }
 }
 
+struct VpnDnsSnapshot: Codable, Equatable {
+    var service: String
+    var servers: [String]
+}
+
+enum VpnDnsParser {
+    static let defaultFallbackIP = "9.9.9.9"
+
+    static func parseServers(_ output: String) -> [String] {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.lowercased().hasPrefix("there aren't any dns servers set") {
+            return []
+        }
+        return trimmed
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { VpnConfigBuilder.isIPAddress($0) }
+    }
+
+    static func isLoopbackOrReservedDNS(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !s.isEmpty else { return true }
+        if s == "localhost" || s == "localhost." || s.hasSuffix(".localhost") {
+            return true
+        }
+        if VpnConfigBuilder.isIPv4(s) {
+            let octets = s.split(separator: ".").compactMap { Int($0) }
+            guard octets.count == 4 else { return true }
+            if octets[0] == 127 || octets[0] == 0 { return true }
+            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) { return true }
+            return false
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, s, &addr6) == 1 {
+            return withUnsafeBytes(of: &addr6) { bytes in
+                let allZero = bytes.allSatisfy { $0 == 0 }
+                if allZero { return true }
+                let isLoopback = bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+                return isLoopback
+            }
+        }
+        return false
+    }
+
+    static func selectUpstreamServer(from candidates: [String], fallback: String = defaultFallbackIP) -> String {
+        for raw in candidates {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if VpnConfigBuilder.isIPAddress(s) && !isLoopbackOrReservedDNS(s) {
+                return s
+            }
+        }
+        return fallback
+    }
+}
+
 enum VpnConfigBuilder {
     static func isIPv4(_ s: String) -> Bool {
         let parts = s.split(separator: ".", omittingEmptySubsequences: false)
@@ -575,13 +631,16 @@ enum VpnConfigBuilder {
         mode: VpnMode,
         transport: VpnTransportMode,
         rules: VpnRules,
-        socksPort: Int = 10808,
-        httpPort: Int = 10809,
+        socksPort: Int = 20808,
+        httpPort: Int = 20809,
         subscriptionHost: String? = nil,
         outboundInterface: String? = nil,
         hasGeoAssets: Bool = true,
         tunName: String = "utun42",
-        tunGateway: String = "198.19.250.1/30"
+        tunGateway: String = "198.19.250.1/30",
+        hijackDNS: Bool = false,
+        dnsListenPort: Int = 53,
+        directDnsOverride: String? = nil
     ) -> [String: Any] {
         let safeInterface = outboundInterface.flatMap { isValidInterfaceName($0) ? $0 : nil }
         let prioDomains = filterAssets(rules.priorityDirectDomains, hasGeoAssets: hasGeoAssets)
@@ -632,6 +691,20 @@ enum VpnConfigBuilder {
                 "sniffing": sniffing
             ]
         ]
+
+        if hijackDNS {
+            inbounds.append([
+                "tag": "dns-in",
+                "listen": "127.0.0.1",
+                "port": dnsListenPort,
+                "protocol": "dokodemo-door",
+                "settings": [
+                    "address": VpnDnsParser.defaultFallbackIP,
+                    "port": 53,
+                    "network": "tcp,udp"
+                ]
+            ])
+        }
 
         if transport == .tun {
             inbounds.append([
@@ -708,7 +781,7 @@ enum VpnConfigBuilder {
             userObj["flow"] = node.flow
         }
 
-        let outbounds: [[String: Any]] = [
+        var outbounds: [[String: Any]] = [
             [
                 "tag": "proxy",
                 "protocol": "vless",
@@ -735,9 +808,45 @@ enum VpnConfigBuilder {
                 "protocol": "blackhole"
             ]
         ]
+        if hijackDNS {
+            outbounds.append([
+                "tag": "dns-out",
+                "protocol": "dns"
+            ])
+        }
+
+        // Resolve direct DNS server upfront so hijackDNS routing & dns config stay consistent and loop-free
+        let directDnsAddr: String
+        if hijackDNS {
+            var candidates: [String] = []
+            if let override = directDnsOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+                candidates.append(override)
+            }
+            candidates.append(contentsOf: rules.directDnsServers)
+            directDnsAddr = VpnDnsParser.selectUpstreamServer(from: candidates)
+        } else {
+            directDnsAddr = rules.directDnsServers.first ?? "localhost"
+        }
 
         // Routing rules (evaluated top-down)
         var routingRules: [[String: Any]] = []
+
+        if hijackDNS {
+            routingRules.append([
+                "type": "field",
+                "inboundTag": ["dns-in"],
+                "outboundTag": "dns-out"
+            ])
+            if isIPAddress(directDnsAddr) {
+                routingRules.append([
+                    "type": "field",
+                    "inboundTag": ["dns-internal"],
+                    "ip": [singleHostCIDR(directDnsAddr)],
+                    "port": "53",
+                    "outboundTag": "direct"
+                ])
+            }
+        }
 
         if rules.blockBitTorrent {
             routingRules.append([
@@ -810,6 +919,15 @@ enum VpnConfigBuilder {
                 "ip": privateIPs,
                 "outboundTag": "direct"
             ])
+            if transport == .tun && hijackDNS {
+                routingRules.append([
+                    "type": "field",
+                    "inboundTag": ["tun-in"],
+                    "port": "53",
+                    "network": "tcp,udp",
+                    "outboundTag": "dns-out"
+                ])
+            }
             routingRules.append([
                 "type": "field",
                 "network": "tcp,udp",
@@ -844,6 +962,15 @@ enum VpnConfigBuilder {
                     "outboundTag": "direct"
                 ])
             }
+            if transport == .tun && hijackDNS {
+                routingRules.append([
+                    "type": "field",
+                    "inboundTag": ["tun-in"],
+                    "port": "53",
+                    "network": "tcp,udp",
+                    "outboundTag": "dns-out"
+                ])
+            }
             routingRules.append([
                 "type": "field",
                 "network": "tcp,udp",
@@ -851,9 +978,8 @@ enum VpnConfigBuilder {
             ])
         }
 
-        // DNS config: localhost for bootstrap + direct corporate/local domains to avoid deadlock & keep split DNS
+        // DNS config: split DNS for bootstrap + direct domains; explicit upstream IP (never localhost) when hijacking DNS
         var dnsServerEntries: [Any] = []
-        let directDnsAddr = rules.directDnsServers.first ?? "localhost"
         var localDnsDomains = bootstrapDomains + prioDomains
         if mode == .smart {
             localDnsDomains += directDomains
@@ -868,11 +994,38 @@ enum VpnConfigBuilder {
                 "skipFallback": true
             ])
         }
-        for srv in rules.dnsServers where !srv.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        var effectiveUpstreamDns: [String] = []
+        for rawSrv in rules.dnsServers {
+            let srv = rawSrv.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !srv.isEmpty else { continue }
+            if hijackDNS && isLoopingDnsServer(srv) {
+                continue
+            }
+            effectiveUpstreamDns.append(srv)
             dnsServerEntries.append(srv)
         }
-        if dnsServerEntries.isEmpty {
+        if hijackDNS && effectiveUpstreamDns.isEmpty {
+            dnsServerEntries.append(directDnsAddr)
+        } else if dnsServerEntries.isEmpty {
             dnsServerEntries.append("localhost")
+        }
+
+        var dnsConfig: [String: Any] = [
+            "servers": dnsServerEntries,
+            "queryStrategy": rules.queryStrategy.isEmpty ? "UseIPv4" : rules.queryStrategy
+        ]
+        if hijackDNS {
+            dnsConfig["tag"] = "dns-internal"
+            dnsConfig["disableFallbackIfMatch"] = true
+            let needsGoogleDnsHost = effectiveUpstreamDns.contains { srv in
+                if let host = URLComponents(string: srv)?.host?.lowercased() {
+                    return host == "dns.google"
+                }
+                return srv.lowercased() == "dns.google"
+            }
+            if needsGoogleDnsHost {
+                dnsConfig["hosts"] = ["dns.google": ["8.8.8.8", "8.8.4.4"]]
+            }
         }
 
         return [
@@ -880,10 +1033,7 @@ enum VpnConfigBuilder {
                 "loglevel": "warning",
                 "access": "none"
             ],
-            "dns": [
-                "servers": dnsServerEntries,
-                "queryStrategy": rules.queryStrategy.isEmpty ? "UseIPv4" : rules.queryStrategy
-            ],
+            "dns": dnsConfig,
             "inbounds": inbounds,
             "outbounds": outbounds,
             "routing": [
@@ -893,18 +1043,31 @@ enum VpnConfigBuilder {
         ]
     }
 
+    private static func isLoopingDnsServer(_ srv: String) -> Bool {
+        if VpnDnsParser.isLoopbackOrReservedDNS(srv) {
+            return true
+        }
+        if let comps = URLComponents(string: srv), let host = comps.host {
+            return VpnDnsParser.isLoopbackOrReservedDNS(host)
+        }
+        return false
+    }
+
     static func buildJSONData(
         node: VpnNode,
         mode: VpnMode,
         transport: VpnTransportMode,
         rules: VpnRules,
-        socksPort: Int = 10808,
-        httpPort: Int = 10809,
+        socksPort: Int = 20808,
+        httpPort: Int = 20809,
         subscriptionHost: String? = nil,
         outboundInterface: String? = nil,
         hasGeoAssets: Bool = true,
         tunName: String = "utun42",
-        tunGateway: String = "198.19.250.1/30"
+        tunGateway: String = "198.19.250.1/30",
+        hijackDNS: Bool = false,
+        dnsListenPort: Int = 53,
+        directDnsOverride: String? = nil
     ) throws -> Data {
         let obj = buildConfig(
             node: node,
@@ -917,7 +1080,10 @@ enum VpnConfigBuilder {
             outboundInterface: outboundInterface,
             hasGeoAssets: hasGeoAssets,
             tunName: tunName,
-            tunGateway: tunGateway
+            tunGateway: tunGateway,
+            hijackDNS: hijackDNS,
+            dnsListenPort: dnsListenPort,
+            directDnsOverride: directDnsOverride
         )
         return try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
     }
